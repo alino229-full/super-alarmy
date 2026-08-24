@@ -1,0 +1,537 @@
+package app.superalarmy.super_alarmy
+
+import android.app.Notification
+import android.app.NotificationChannel
+import android.app.NotificationManager
+import android.app.PendingIntent
+import android.app.Service
+import android.content.Context
+import android.content.Intent
+import android.media.AudioAttributes
+import android.media.AudioManager
+import android.media.MediaPlayer
+import android.media.ToneGenerator
+import android.media.RingtoneManager
+import android.net.Uri
+import android.os.Build
+import android.os.Handler
+import android.os.IBinder
+import android.os.Looper
+import android.os.PowerManager
+import android.os.VibrationEffect
+import android.os.Vibrator
+import android.os.VibratorManager
+import android.provider.Settings
+import android.speech.tts.TextToSpeech
+import android.util.Log
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.launch
+import app.superalarmy.super_alarmy.bridge.NativeAlarmEvent
+import app.superalarmy.super_alarmy.bridge.NativeAlarmRun
+import app.superalarmy.super_alarmy.bridge.NativeAlarmState
+import java.util.Locale
+import kotlin.math.ceil
+
+class AlarmService : Service() {
+    private val handler = Handler(Looper.getMainLooper())
+    private val motivationScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private lateinit var audioManager: AudioManager
+    private var mediaPlayer: MediaPlayer? = null
+    private var originalAlarmVolume: Int? = null
+    private var wakeLock: PowerManager.WakeLock? = null
+    private var currentAlarmId: String? = null
+    private var scheduledAtMs: Long = 0L
+    private var startedAtMs: Long = 0L
+    private var vibrating = false
+    private var soundPlan: AlarmSoundPlan = AlarmSoundPlan.DEFAULT
+    private var toneGenerator: ToneGenerator? = null
+    private var speaker: TextToSpeech? = null
+    private var speakerReady = false
+    private var alarmReason: String = ""
+
+    private val foregroundWatchdog = object : Runnable {
+        override fun run() {
+            if (currentAlarmId == null) return
+            if (!AlarmSession.isUiVisible) launchAlarmUi(currentAlarmId!!)
+            handler.postDelayed(this, WATCHDOG_INTERVAL_MS)
+        }
+    }
+
+    override fun onCreate() {
+        super.onCreate()
+        audioManager = getSystemService(AudioManager::class.java)
+        createNotificationChannel()
+    }
+
+    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        when (intent?.action) {
+            ACTION_STOP -> stopAlarm(intent.getStringExtra(AlarmScheduler.EXTRA_ALARM_ID), overridden = false)
+            ACTION_OVERRIDE -> stopAlarm(intent.getStringExtra(AlarmScheduler.EXTRA_ALARM_ID), overridden = true)
+            ACTION_SNOOZE -> snoozeAlarm(intent.getStringExtra(AlarmScheduler.EXTRA_ALARM_ID))
+            ACTION_START -> startAlarm(
+                intent.getStringExtra(AlarmScheduler.EXTRA_ALARM_ID),
+                intent.getLongExtra(EXTRA_SCHEDULED_AT, 0L),
+            )
+            else -> if (currentAlarmId == null) stopSelf()
+        }
+        return START_REDELIVER_INTENT
+    }
+
+    private fun startAlarm(alarmId: String?, scheduledAt: Long) {
+        if (alarmId == null) {
+            if (currentAlarmId == null) stopSelf()
+            return
+        }
+        if (alarmId == currentAlarmId) {
+            // Déjà en sonnerie : on se contente de ramener l'interface au premier plan.
+            launchAlarmUi(alarmId)
+            return
+        }
+        if (currentAlarmId != null) releaseRingingResources()
+
+        val record = AlarmStore(this).get(alarmId)
+        currentAlarmId = alarmId
+        startedAtMs = System.currentTimeMillis()
+        scheduledAtMs = if (scheduledAt > 0L) scheduledAt else startedAtMs
+        AlarmSession.begin(
+            context = this,
+            id = alarmId,
+            startedAtMs = startedAtMs,
+            scheduledAtMs = scheduledAtMs,
+            skyFallbackDelayMinutes = record?.skyFallbackDelayMinutes ?: 5L,
+            missionPlanJson = record?.missionPlanJson ?: MissionPlanCodec.DEFAULT_JSON,
+        )
+
+        soundPlan = AlarmSoundPlan.decode(record?.soundPlanJson)
+        alarmReason = record?.reason.orEmpty()
+        startForeground(NOTIFICATION_ID, buildNotification(alarmId, alarmReason))
+        acquireWakeLock()
+        rememberOriginalVolume()
+        startSound()
+        startVolumeRamp()
+        scheduleVibration()
+        scheduleBackupSound()
+        startTimePressureVoice(record?.hour, record?.minute)
+
+        AlarmEventBridge.send(
+            NativeAlarmEvent(
+                alarmId = alarmId,
+                state = NativeAlarmState.RINGING,
+                occurredAtEpochMs = startedAtMs,
+                scheduledAtEpochMs = scheduledAtMs,
+                startedAtEpochMs = startedAtMs,
+                durationSeconds = 0,
+                attempts = 0,
+                message = null,
+            ),
+        )
+
+        launchAlarmUi(alarmId)
+        handler.postDelayed(foregroundWatchdog, WATCHDOG_INTERVAL_MS)
+        prepareMotivation(alarmId, record?.reason.orEmpty(), record?.hour, record?.minute)
+    }
+
+    /**
+     * Reporte la sonnerie.
+     *
+     * Le report reste borné : au-delà du nombre choisi, le bouton disparaît et seule la mission
+     * met fin au réveil. Aucun dénouement n'est inscrit à l'historique, la sonnerie n'est que
+     * suspendue.
+     */
+    private fun snoozeAlarm(requestedId: String?) {
+        val id = currentAlarmId ?: return
+        if (requestedId != null && requestedId != id) return
+        val plan = soundPlan
+        if (!plan.snoozeEnabled) return
+        if (AlarmSession.snoozeCount(this, id) >= plan.snoozeMaxRepeats) return
+        AlarmSession.registerSnooze(this, id)
+        val at = System.currentTimeMillis() + plan.snoozeMinutes * 60_000L
+        AlarmScheduler(this).scheduleSnooze(id, at)
+        releaseRingingResources()
+        AlarmSession.end(this)
+        stopForeground(STOP_FOREGROUND_REMOVE)
+        stopSelf()
+    }
+
+    /**
+     * Prépare le message du matin pendant la sonnerie.
+     *
+     * La mission dure généralement plusieurs dizaines de secondes : c'est le seul moment où une
+     * génération distante peut aboutir sans jamais faire attendre la personne. En cas d'échec ou
+     * d'absence de réseau, le texte local prend le relais sans que rien ne se voie.
+     */
+    private fun prepareMotivation(alarmId: String, reason: String, hour: Long?, minute: Long?) {
+        val store = MotivationStore(this)
+        store.clearPrepared(alarmId)
+        if (!store.remoteEnabled) return
+        motivationScope.launch {
+            val text = RemoteMotivation.generate(
+                context = applicationContext,
+                reason = reason,
+                hour = (hour ?: 0L).toInt(),
+                minute = (minute ?: 0L).toInt(),
+                secondsToProve = -1,
+            )
+            if (text != null) store.storePrepared(alarmId, text)
+        }
+    }
+
+    /**
+     * Ramène l'écran de sonnerie au premier plan.
+     *
+     * Le premier lancement profite de la fenêtre d'autorisation accordée par `setAlarmClock()`.
+     * Les relances ultérieures (retour à l'accueil, bascule vers une autre application) exigent
+     * l'autorisation « Afficher par-dessus les autres applications », exposée dans le centre de
+     * protection. Sans elle, la notification plein écran reste le seul recours.
+     */
+    private fun launchAlarmUi(alarmId: String) {
+        runCatching { startActivity(MissionRouter.intent(this, alarmId)) }
+            .onFailure { error -> Log.w(TAG, "Relance de l'écran de sonnerie refusée par le système", error) }
+    }
+
+    private fun startSound() {
+        val chosen = soundPlan.soundUri.takeIf { it.isNotBlank() }?.let { raw ->
+            runCatching { Uri.parse(raw) }.getOrNull()
+        }
+        val uri: Uri = chosen
+            ?: RingtoneManager.getDefaultUri(RingtoneManager.TYPE_ALARM)
+            ?: RingtoneManager.getDefaultUri(RingtoneManager.TYPE_NOTIFICATION)
+            ?: Settings.System.DEFAULT_ALARM_ALERT_URI
+        mediaPlayer = runCatching {
+            MediaPlayer().apply {
+                setAudioAttributes(
+                    AudioAttributes.Builder()
+                        .setUsage(AudioAttributes.USAGE_ALARM)
+                        .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
+                        .build(),
+                )
+                setDataSource(this@AlarmService, uri)
+                isLooping = true
+                val opening = openingFraction().toFloat()
+                setVolume(opening, opening)
+                prepare()
+                start()
+            }
+        }.onFailure { error -> Log.e(TAG, "Lecture de la sonnerie impossible", error) }.getOrNull()
+    }
+
+    /**
+     * Réveil en douceur.
+     *
+     * Le volume part d'une fraction basse et rejoint le niveau choisi au terme de la durée
+     * réglée. Durée nulle : le niveau plein est appliqué immédiatement.
+     */
+    private fun startVolumeRamp() {
+        val target = soundPlan.volumeFraction
+        val seconds = soundPlan.gentleWakeSeconds
+        if (seconds <= 0) {
+            applyVolume(target)
+            return
+        }
+        applyVolume(target * GENTLE_START)
+        val stepMs = (seconds * 1000L) / RAMP_STEPS
+        for (step in 1..RAMP_STEPS) {
+            val fraction = target * (GENTLE_START + (1.0 - GENTLE_START) * step / RAMP_STEPS)
+            handler.postDelayed({ applyVolume(fraction) }, stepMs * step)
+        }
+    }
+
+    private fun openingFraction(): Double =
+        if (soundPlan.gentleWakeSeconds <= 0) {
+            soundPlan.volumeFraction
+        } else {
+            soundPlan.volumeFraction * GENTLE_START
+        }
+
+    private fun rememberOriginalVolume() {
+        originalAlarmVolume =
+            runCatching { audioManager.getStreamVolume(AudioManager.STREAM_ALARM) }.getOrNull()
+    }
+
+    /**
+     * Applique un niveau sonore.
+     *
+     * `setStreamVolume` lève une `SecurityException` lorsque le mode Ne pas déranger est actif
+     * sans l'autorisation d'accès aux règles de notification : le niveau est alors appliqué
+     * directement au lecteur, ce qui garantit que la sonnerie continue au lieu de faire tomber
+     * le service.
+     */
+    private fun applyVolume(fraction: Double) {
+        val bounded = fraction.coerceIn(0.05, 1.0)
+        val systemApplied = runCatching {
+            val max = audioManager.getStreamMaxVolume(AudioManager.STREAM_ALARM)
+            val target = ceil(max * bounded).toInt().coerceIn(1, max)
+            audioManager.setStreamVolume(AudioManager.STREAM_ALARM, target, 0)
+        }.isSuccess
+        if (!systemApplied) {
+            Log.w(TAG, "Volume système verrouillé : niveau appliqué au lecteur")
+        }
+        runCatching { mediaPlayer?.setVolume(bounded.toFloat(), bounded.toFloat()) }
+    }
+
+    private fun scheduleVibration() {
+        if (!soundPlan.vibrate) return
+        val delay = (soundPlan.gentleWakeSeconds * 1000L).coerceAtMost(60_000L)
+        handler.postDelayed({ startVibration() }, delay)
+    }
+
+    /**
+     * Bip de secours.
+     *
+     * Il prend le relais immédiatement si la sonnerie choisie n'a pas pu démarrer, et vient s'y
+     * ajouter après deux minutes si le réveil dure : un fichier inaudible ne doit jamais laisser
+     * quelqu'un dormir.
+     */
+    private fun scheduleBackupSound() {
+        if (!soundPlan.backupSound) return
+        if (mediaPlayer == null) {
+            startBackupSound()
+            return
+        }
+        handler.postDelayed({ startBackupSound() }, BACKUP_DELAY_MS)
+    }
+
+    private fun startBackupSound() {
+        if (currentAlarmId == null || toneGenerator != null) return
+        toneGenerator = runCatching {
+            ToneGenerator(AudioManager.STREAM_ALARM, ToneGenerator.MAX_VOLUME)
+        }.onFailure { error -> Log.w(TAG, "Bip de secours indisponible", error) }.getOrNull()
+        val generator = toneGenerator ?: return
+        val beep = object : Runnable {
+            override fun run() {
+                if (currentAlarmId == null) return
+                runCatching { generator.startTone(ToneGenerator.TONE_CDMA_HIGH_L, 700) }
+                handler.postDelayed(this, BACKUP_PERIOD_MS)
+            }
+        }
+        handler.post(beep)
+    }
+
+    /**
+     * Pression du temps : une voix annonce l'heure et la raison, puis les minutes perdues.
+     */
+    private fun startTimePressureVoice(hour: Long?, minute: Long?) {
+        if (!soundPlan.timePressureVoice) return
+        speaker = TextToSpeech(applicationContext) { status ->
+            if (status != TextToSpeech.SUCCESS) return@TextToSpeech
+            speakerReady = true
+            runCatching {
+                speaker?.language = Locale.FRANCE
+                speaker?.setAudioAttributes(
+                    AudioAttributes.Builder()
+                        .setUsage(AudioAttributes.USAGE_ALARM)
+                        .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
+                        .build(),
+                )
+            }
+            val opening = buildString {
+                if (hour != null && minute != null) {
+                    append("Il est ")
+                    append(hour)
+                    append(" heure")
+                    if (minute > 0L) {
+                        append(" ")
+                        append(minute)
+                    }
+                    append(". ")
+                }
+                if (alarmReason.isNotBlank()) append(alarmReason)
+            }
+            handler.post { speak(opening) }
+            handler.postDelayed(timePressureTicker, VOICE_PERIOD_MS)
+        }
+    }
+
+    private val timePressureTicker = object : Runnable {
+        override fun run() {
+            if (currentAlarmId == null) return
+            val minutes = ((System.currentTimeMillis() - startedAtMs) / 60_000L)
+                .coerceAtLeast(1L)
+            speak("$minutes minute" + (if (minutes > 1L) "s" else "") + " perdue" + (if (minutes > 1L) "s" else "") + ".")
+            handler.postDelayed(this, VOICE_PERIOD_MS)
+        }
+    }
+
+    private fun speak(text: String) {
+        if (!speakerReady || text.isBlank()) return
+        runCatching {
+            speaker?.speak(text, TextToSpeech.QUEUE_FLUSH, null, "super-alarmy")
+        }
+    }
+
+    private fun startVibration() {
+        runCatching {
+            val effect = VibrationEffect.createWaveform(longArrayOf(0, 650, 350), 0)
+            vibrator().vibrate(effect)
+            vibrating = true
+        }.onFailure { error -> Log.w(TAG, "Vibration indisponible", error) }
+    }
+
+    private fun stopAlarm(requestedId: String?, overridden: Boolean) {
+        if (requestedId != null && currentAlarmId != null && requestedId != currentAlarmId) return
+        val id = currentAlarmId
+        val stoppedAt = System.currentTimeMillis()
+        val duration = if (startedAtMs > 0L) ((stoppedAt - startedAtMs) / 1000L).coerceAtLeast(0L) else 0L
+        val scheduled = scheduledAtMs
+        val started = startedAtMs
+        val attempts = AlarmSession.attempts.coerceAtLeast(1).toLong()
+
+        releaseRingingResources()
+        AlarmSession.end(this)
+        stopForeground(STOP_FOREGROUND_REMOVE)
+        stopSelf()
+
+        if (id != null) {
+            runCatching {
+                AlarmScheduler(this).cancelSnooze(id)
+                AlarmSession.resetSnooze(this, id)
+            }
+            runCatching { AlarmScheduler(this).forgetIfConsumed(id) }
+            // Consigne d'abord en local : la sonnerie fonctionne sans moteur Flutter, et
+            // l'historique ne doit pas dépendre de la présence de l'interface au moment de
+            // l'arrêt.
+            runCatching {
+                AlarmRunStore(this).append(
+                    NativeAlarmRun(
+                        alarmId = id,
+                        scheduledAtEpochMs = if (scheduled > 0L) scheduled else stoppedAt,
+                        startedAtEpochMs = if (started > 0L) started else stoppedAt,
+                        durationSeconds = duration,
+                        result = if (overridden) "overridden" else "completed",
+                        attempts = attempts,
+                        message = if (overridden) "Dérogation sûre confirmée" else null,
+                    ),
+                )
+            }
+            AlarmEventBridge.send(
+                NativeAlarmEvent(
+                    alarmId = id,
+                    state = if (overridden) NativeAlarmState.OVERRIDDEN else NativeAlarmState.COMPLETED,
+                    occurredAtEpochMs = stoppedAt,
+                    scheduledAtEpochMs = if (scheduled > 0L) scheduled else stoppedAt,
+                    startedAtEpochMs = if (started > 0L) started else stoppedAt,
+                    durationSeconds = duration,
+                    attempts = attempts,
+                    message = if (overridden) "Dérogation sûre confirmée" else null,
+                ),
+            )
+        }
+    }
+
+    private fun releaseRingingResources() {
+        handler.removeCallbacksAndMessages(null)
+        runCatching { toneGenerator?.stopTone() }
+        runCatching { toneGenerator?.release() }
+        toneGenerator = null
+        runCatching { speaker?.stop() }
+        runCatching { speaker?.shutdown() }
+        speaker = null
+        speakerReady = false
+        runCatching { mediaPlayer?.stop() }
+        runCatching { mediaPlayer?.release() }
+        mediaPlayer = null
+        restoreVolume()
+        cancelVibration()
+        wakeLock?.takeIf { it.isHeld }?.let { runCatching { it.release() } }
+        wakeLock = null
+        currentAlarmId = null
+        startedAtMs = 0L
+        scheduledAtMs = 0L
+    }
+
+    private fun restoreVolume() {
+        originalAlarmVolume?.let { volume ->
+            runCatching { audioManager.setStreamVolume(AudioManager.STREAM_ALARM, volume, 0) }
+        }
+        originalAlarmVolume = null
+    }
+
+    private fun cancelVibration() {
+        if (!vibrating) return
+        runCatching { vibrator().cancel() }
+        vibrating = false
+    }
+
+    private fun vibrator(): Vibrator = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+        getSystemService(VibratorManager::class.java).defaultVibrator
+    } else {
+        @Suppress("DEPRECATION")
+        getSystemService(Context.VIBRATOR_SERVICE) as Vibrator
+    }
+
+    private fun acquireWakeLock() {
+        val powerManager = getSystemService(PowerManager::class.java)
+        wakeLock = runCatching {
+            powerManager.newWakeLock(
+                PowerManager.PARTIAL_WAKE_LOCK,
+                "super_alarmy:alarm_engine",
+            ).apply { acquire(30 * 60 * 1_000L) }
+        }.getOrNull()
+    }
+
+    private fun buildNotification(alarmId: String, reason: String): Notification {
+        val fullScreenIntent = PendingIntent.getActivity(
+            this,
+            AlarmScheduler.requestCodeFor(this, alarmId),
+            MissionRouter.intent(this, alarmId),
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+        )
+        return Notification.Builder(this, CHANNEL_ID)
+            .setSmallIcon(android.R.drawable.ic_lock_idle_alarm)
+            .setContentTitle("Il est temps de vous lever")
+            .setContentText(reason.ifBlank { "Votre engagement vous attend." })
+            .setCategory(Notification.CATEGORY_ALARM)
+            .setPriority(Notification.PRIORITY_MAX)
+            .setOngoing(true)
+            .setAutoCancel(false)
+            .setVisibility(Notification.VISIBILITY_PUBLIC)
+            .setContentIntent(fullScreenIntent)
+            .setFullScreenIntent(fullScreenIntent, true)
+            .addAction(Notification.Action.Builder(null, "Ouvrir la mission", fullScreenIntent).build())
+            .build()
+    }
+
+    private fun createNotificationChannel() {
+        val channel = NotificationChannel(
+            CHANNEL_ID,
+            "Réveils actifs",
+            NotificationManager.IMPORTANCE_HIGH,
+        ).apply {
+            description = "Sonnerie et mission des réveils scellés"
+            lockscreenVisibility = Notification.VISIBILITY_PUBLIC
+            setSound(null, null)
+            enableVibration(false)
+            setBypassDnd(true)
+        }
+        getSystemService(NotificationManager::class.java).createNotificationChannel(channel)
+    }
+
+    override fun onDestroy() {
+        releaseRingingResources()
+        AlarmSession.end(this)
+        motivationScope.cancel()
+        super.onDestroy()
+    }
+
+    override fun onBind(intent: Intent?): IBinder? = null
+
+    companion object {
+        const val ACTION_START = "app.superalarmy.action.START_ALARM"
+        const val ACTION_STOP = "app.superalarmy.action.STOP_ALARM"
+        const val ACTION_OVERRIDE = "app.superalarmy.action.OVERRIDE_ALARM"
+        const val ACTION_SNOOZE = "app.superalarmy.action.SNOOZE_ALARM"
+        const val EXTRA_SCHEDULED_AT = "scheduled_at"
+        private const val TAG = "SuperAlarmyService"
+        private const val CHANNEL_ID = "super_alarmy_ringing"
+        private const val NOTIFICATION_ID = 4107
+        private const val WATCHDOG_INTERVAL_MS = 2_500L
+        private const val GENTLE_START = 0.12
+        private const val RAMP_STEPS = 24
+        private const val BACKUP_DELAY_MS = 120_000L
+        private const val BACKUP_PERIOD_MS = 1_400L
+        private const val VOICE_PERIOD_MS = 45_000L
+    }
+}

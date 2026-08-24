@@ -1,0 +1,175 @@
+package app.superalarmy.super_alarmy
+
+import android.content.Context
+import android.security.keystore.KeyGenParameterSpec
+import android.security.keystore.KeyProperties
+import android.util.Base64
+import org.json.JSONArray
+import org.json.JSONObject
+import java.security.KeyStore
+import javax.crypto.Cipher
+import javax.crypto.KeyGenerator
+import javax.crypto.SecretKey
+import javax.crypto.spec.GCMParameterSpec
+
+class MissionReferenceStore(context: Context) {
+    private val preferences = context.getSharedPreferences(PREFERENCES, Context.MODE_PRIVATE)
+    private val key: SecretKey by lazy { loadOrCreateKey() }
+
+    @Synchronized
+    fun appendEmbedding(alarmId: String, vector: FloatArray, thumbnailJpeg: ByteArray?) {
+        val current = getEmbeddings(alarmId).toMutableList()
+        if (current.size >= 5) current.removeAt(0)
+        current.add(vector)
+        val threshold = calibrateThreshold(current)
+        val json = JSONObject().apply {
+            val embeddings = JSONArray()
+            current.forEach { values ->
+                embeddings.put(JSONArray().apply { values.forEach { put(it.toDouble()) } })
+            }
+            put("embeddings", embeddings)
+            put("threshold", threshold)
+            put("capturedAt", System.currentTimeMillis())
+        }
+        val editor = preferences.edit().putString(referenceKey(alarmId), encrypt(json.toString().toByteArray()))
+        if (thumbnailJpeg != null && preferences.getString(thumbnailKey(alarmId), null) == null) {
+            editor.putString(thumbnailKey(alarmId), encrypt(thumbnailJpeg))
+        }
+        editor.apply()
+    }
+
+    @Synchronized
+    fun getEmbeddings(alarmId: String): List<FloatArray> {
+        val encrypted = preferences.getString(referenceKey(alarmId), null) ?: return emptyList()
+        return runCatching {
+            val json = JSONObject(String(decrypt(encrypted)))
+            val array = json.getJSONArray("embeddings")
+            List(array.length()) { index ->
+                val values = array.getJSONArray(index)
+                FloatArray(values.length()) { valueIndex -> values.getDouble(valueIndex).toFloat() }
+            }
+        }.getOrElse { emptyList() }
+    }
+
+    fun getThreshold(alarmId: String): Double {
+        val encrypted = preferences.getString(referenceKey(alarmId), null) ?: return DEFAULT_THRESHOLD
+        return runCatching { JSONObject(String(decrypt(encrypted))).getDouble("threshold") }
+            .getOrDefault(DEFAULT_THRESHOLD)
+    }
+
+    /**
+     * Déchiffre uniquement la petite vignette enregistrée lors de l'enrôlement.
+     * La photo reste chiffrée au repos et n'est chargée en mémoire que pendant la mission.
+     */
+    @Synchronized
+    fun getThumbnailJpeg(alarmId: String): ByteArray? {
+        val encrypted = preferences.getString(thumbnailKey(alarmId), null) ?: return null
+        return runCatching { decrypt(encrypted) }.getOrNull()
+    }
+
+    /** Nombre de vues réellement enregistrées : seule mesure fiable de l'avancement. */
+    @Synchronized
+    fun count(alarmId: String): Int = getEmbeddings(alarmId).size
+
+    @Synchronized
+    fun clear(alarmId: String) {
+        preferences.edit()
+            .remove(referenceKey(alarmId))
+            .remove(thumbnailKey(alarmId))
+            .apply()
+    }
+
+    /**
+     * Prépare l'enrôlement sans déchiffrer ni réencoder les données.
+     *
+     * En création, tout brouillon abandonné est supprimé. En modification, l'empreinte du réveil
+     * est copiée vers le brouillon : les vues existantes sont immédiatement visibles et peuvent
+     * être complétées. Le réveil d'origine reste intact tant que l'utilisateur n'enregistre pas.
+     */
+    @Synchronized
+    fun prepareDraftFromAlarm(alarmId: String?) {
+        val editor = preferences.edit()
+            .remove(referenceKey(DRAFT_ID))
+            .remove(thumbnailKey(DRAFT_ID))
+        if (alarmId != null) {
+            preferences.getString(referenceKey(alarmId), null)?.let { reference ->
+                editor.putString(referenceKey(DRAFT_ID), reference)
+            }
+            preferences.getString(thumbnailKey(alarmId), null)?.let { thumbnail ->
+                editor.putString(thumbnailKey(DRAFT_ID), thumbnail)
+            }
+        }
+        editor.apply()
+    }
+
+    @Synchronized
+    fun moveDraftToAlarm(alarmId: String) {
+        val reference = preferences.getString(referenceKey(DRAFT_ID), null) ?: return
+        val thumbnail = preferences.getString(thumbnailKey(DRAFT_ID), null)
+        preferences.edit()
+            .putString(referenceKey(alarmId), reference)
+            .apply {
+                if (thumbnail != null) putString(thumbnailKey(alarmId), thumbnail)
+            }
+            .remove(referenceKey(DRAFT_ID))
+            .remove(thumbnailKey(DRAFT_ID))
+            .apply()
+    }
+
+    private fun calibrateThreshold(embeddings: List<FloatArray>): Double {
+        if (embeddings.size < 2) return DEFAULT_THRESHOLD
+        val similarities = mutableListOf<Double>()
+        for (first in embeddings.indices) {
+            for (second in first + 1 until embeddings.size) {
+                similarities += cosine(embeddings[first], embeddings[second])
+            }
+        }
+        return (similarities.average() - 0.08).coerceIn(0.68, 0.88)
+    }
+
+    private fun cosine(a: FloatArray, b: FloatArray): Double = EmbeddingMath.cosine(a, b)
+
+    private fun encrypt(data: ByteArray): String {
+        val cipher = Cipher.getInstance(TRANSFORMATION)
+        cipher.init(Cipher.ENCRYPT_MODE, key)
+        val payload = cipher.iv + cipher.doFinal(data)
+        return Base64.encodeToString(payload, Base64.NO_WRAP)
+    }
+
+    private fun decrypt(value: String): ByteArray {
+        val payload = Base64.decode(value, Base64.NO_WRAP)
+        val iv = payload.copyOfRange(0, IV_SIZE)
+        val encrypted = payload.copyOfRange(IV_SIZE, payload.size)
+        val cipher = Cipher.getInstance(TRANSFORMATION)
+        cipher.init(Cipher.DECRYPT_MODE, key, GCMParameterSpec(128, iv))
+        return cipher.doFinal(encrypted)
+    }
+
+    private fun loadOrCreateKey(): SecretKey {
+        val keyStore = KeyStore.getInstance("AndroidKeyStore").apply { load(null) }
+        (keyStore.getKey(KEY_ALIAS, null) as? SecretKey)?.let { return it }
+        val generator = KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES, "AndroidKeyStore")
+        generator.init(
+            KeyGenParameterSpec.Builder(
+                KEY_ALIAS,
+                KeyProperties.PURPOSE_ENCRYPT or KeyProperties.PURPOSE_DECRYPT,
+            )
+                .setBlockModes(KeyProperties.BLOCK_MODE_GCM)
+                .setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE)
+                .build(),
+        )
+        return generator.generateKey()
+    }
+
+    private fun referenceKey(id: String) = "reference:$id"
+    private fun thumbnailKey(id: String) = "thumbnail:$id"
+
+    companion object {
+        const val DRAFT_ID = "draft-enrollment"
+        private const val PREFERENCES = "super_alarmy_mission_references"
+        private const val KEY_ALIAS = "super_alarmy_reference_key_v1"
+        private const val TRANSFORMATION = "AES/GCM/NoPadding"
+        private const val IV_SIZE = 12
+        private const val DEFAULT_THRESHOLD = 0.78
+    }
+}
