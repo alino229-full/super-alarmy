@@ -5,6 +5,7 @@ import android.app.PendingIntent
 import android.content.Context
 import android.content.Intent
 import android.os.Build
+import android.util.Log
 import app.superalarmy.super_alarmy.bridge.NativeAlarmRecord
 
 class AlarmScheduler(private val context: Context) {
@@ -25,23 +26,36 @@ class AlarmScheduler(private val context: Context) {
     }
 
     fun cancel(id: String) {
+        // Un réveil annulé n'a plus de cycle : sans cet oubli, un report
+        // encore mémorisé retiendrait la protection jusqu'à son échéance.
+        AlarmCycle.clearSnooze(context, id)
         cancelPending(id)
         store.remove(id)
         releaseRequestCode(context, id)
     }
 
+    /**
+     * Reprogramme tout ce qui peut l'être, chaque réveil isolé des autres.
+     *
+     * Appelée au démarrage du téléphone : un enregistrement fautif ne doit pas emporter les
+     * réveils suivants avec lui. Mieux vaut sonner quatre fois sur cinq que zéro.
+     */
     fun rescheduleAll() {
         val now = System.currentTimeMillis()
         store.all().forEach { record ->
-            val next = if (record.triggerAtEpochMs > now) {
-                record.triggerAtEpochMs
-            } else {
-                NextOccurrenceCalculator.compute(record, now)
-            }
-            if (next != null) {
-                val updated = record.copy(triggerAtEpochMs = next)
-                store.upsert(updated)
-                runCatching { scheduleAt(updated, next) }
+            runCatching {
+                val next = if (record.triggerAtEpochMs > now) {
+                    record.triggerAtEpochMs
+                } else {
+                    NextOccurrenceCalculator.compute(record, now)
+                }
+                if (next != null) {
+                    val updated = record.copy(triggerAtEpochMs = next)
+                    store.upsert(updated)
+                    scheduleAt(updated, next)
+                }
+            }.onFailure { error ->
+                Log.e(TAG, "Réveil ${record.id} non reprogrammé", error)
             }
         }
     }
@@ -65,11 +79,19 @@ class AlarmScheduler(private val context: Context) {
      * Le report utilise son propre code de requête : le réveil récurrent programmé pour demain
      * ne doit pas être écrasé par un rappel de cinq minutes.
      */
-    fun scheduleSnooze(id: String, atMs: Long) {
+    fun scheduleSnooze(id: String, atMs: Long, originalScheduledAtMs: Long = 0L) {
+        // Le cycle de réveil continue pendant le silence du report : c'est ce
+        // que retient AlarmCycle, et ce qui empêche la désinstallation.
+        AlarmCycle.registerSnooze(context, id, atMs, originalScheduledAtMs)
         val requestCode = requestCodeFor(context, "$id#snooze")
         val fireIntent = Intent(context, AlarmReceiver::class.java).apply {
             action = ACTION_FIRE
             putExtra(EXTRA_ALARM_ID, id)
+            // L'heure prévue voyage avec le rappel : l'enregistrement, lui, pointe déjà sur
+            // l'occurrence suivante et donnerait à l'historique une heure prévue à venir.
+            if (originalScheduledAtMs > 0L) {
+                putExtra(AlarmService.EXTRA_SCHEDULED_AT, originalScheduledAtMs)
+            }
         }
         val operation = PendingIntent.getBroadcast(
             context,
@@ -89,6 +111,7 @@ class AlarmScheduler(private val context: Context) {
     }
 
     fun cancelSnooze(id: String) {
+        AlarmCycle.clearSnooze(context, id)
         val intent = Intent(context, AlarmReceiver::class.java).apply { action = ACTION_FIRE }
         PendingIntent.getBroadcast(
             context,
@@ -144,6 +167,8 @@ class AlarmScheduler(private val context: Context) {
     }
 
     companion object {
+        private const val TAG = "SuperAlarmyScheduler"
+
         const val ACTION_FIRE = "app.superalarmy.action.FIRE"
         const val EXTRA_ALARM_ID = "alarm_id"
 
@@ -159,8 +184,7 @@ class AlarmScheduler(private val context: Context) {
          */
         @Synchronized
         fun requestCodeFor(context: Context, id: String): Int {
-            val preferences = context.applicationContext
-                .getSharedPreferences(REQUEST_CODES, Context.MODE_PRIVATE)
+            val preferences = BootAwareStorage.preferences(context, REQUEST_CODES)
             val existing = preferences.getInt(id, -1)
             if (existing != -1) return existing
             val next = preferences.getInt(KEY_NEXT, FIRST_REQUEST_CODE)
@@ -170,8 +194,7 @@ class AlarmScheduler(private val context: Context) {
 
         @Synchronized
         private fun releaseRequestCode(context: Context, id: String) {
-            context.applicationContext
-                .getSharedPreferences(REQUEST_CODES, Context.MODE_PRIVATE)
+            BootAwareStorage.preferences(context, REQUEST_CODES)
                 .edit()
                 .remove(id)
                 .apply()

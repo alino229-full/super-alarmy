@@ -11,9 +11,8 @@ import org.json.JSONObject
  * La sonnerie, la mission et l'arrêt fonctionnent sans moteur Flutter : sans cette file, tout
  * réveil accompli alors que l'interface n'était pas ouverte disparaissait de l'historique.
  */
-class AlarmRunStore(context: Context) {
-    private val preferences = context.applicationContext
-        .getSharedPreferences(PREFERENCES, Context.MODE_PRIVATE)
+class AlarmRunStore private constructor(context: Context) {
+    private val preferences = BootAwareStorage.preferences(context, PREFERENCES)
 
     @Synchronized
     fun append(run: NativeAlarmRun) {
@@ -64,9 +63,21 @@ class AlarmRunStore(context: Context) {
         message = if (json.isNull("message")) null else json.optString("message", "").ifBlank { null },
     )
 
-    private companion object {
-        const val PREFERENCES = "super_alarmy_pending_runs"
-        const val KEY_RUNS = "runs"
-        const val MAX_RUNS = 50
+    companion object {
+        @Volatile
+        private var instance: AlarmRunStore? = null
+
+        /**
+         * Instance unique du processus : le service et le pont Flutter écrivent tous deux ici, et
+         * `@Synchronized` sur des instances distinctes ne les excluait pas.
+         */
+        fun get(context: Context): AlarmRunStore =
+            instance ?: synchronized(this) {
+                instance ?: AlarmRunStore(context.applicationContext).also { instance = it }
+            }
+
+        private const val PREFERENCES = "super_alarmy_pending_runs"
+        private const val KEY_RUNS = "runs"
+        private const val MAX_RUNS = 50
     }
 }

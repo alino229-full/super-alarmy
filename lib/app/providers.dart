@@ -1,6 +1,7 @@
 import 'dart:async';
 
 import 'package:drift/drift.dart';
+import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:shared_preferences/shared_preferences.dart';
@@ -35,9 +36,11 @@ alarmDraftProvider = StateNotifierProvider<AlarmDraftController, AlarmDraft>(
 );
 
 class AlarmDraftController extends StateNotifier<AlarmDraft> {
-  AlarmDraftController() : super(_initialDraft());
+  AlarmDraftController() : super(initialDraft());
 
-  static AlarmDraft _initialDraft() {
+  /// Brouillon vierge. Publique parce que l'assistant en a besoin : une création doit repartir
+  /// d'une page blanche même si la copie de travail précédente n'a pas été nettoyée.
+  static AlarmDraft initialDraft() {
     final DateTime now = DateTime.now();
     final DateTime target = now.add(const Duration(hours: 8));
     return AlarmDraft(
@@ -67,7 +70,7 @@ class AlarmDraftController extends StateNotifier<AlarmDraft> {
     missions: List<WakeMission>.unmodifiable(missions),
   );
   void replace(AlarmDraft draft) => state = draft;
-  void reset() => state = _initialDraft();
+  void reset() => state = initialDraft();
 }
 
 AlarmDraft alarmDraftFromAlarm(Alarm alarm) {
@@ -136,6 +139,11 @@ Future<void> loadUserPreferences(Ref ref) async {
       preferences.getBool('haptics') ?? true;
 }
 
+/// Charge les préférences après la première frame, sans retenir l'affichage de l'accueil.
+final FutureProvider<void> userPreferencesProvider = FutureProvider<void>(
+  loadUserPreferences,
+);
+
 class AlarmEventListener extends AlarmEventApi {
   AlarmEventListener(this.ref);
 
@@ -149,7 +157,19 @@ class AlarmEventListener extends AlarmEventApi {
 
   @override
   void onAlarmEvent(NativeAlarmEvent event) {
-    unawaited(_handle(event));
+    unawaited(_guard(event));
+  }
+
+  /// Un événement natif qui échoue ne doit ni disparaître sans bruit, ni remonter en erreur
+  /// asynchrone non capturée : la base peut être verrouillée, le disque plein, l'écriture
+  /// refusée. L'historique perd alors une ligne, mais l'application reste capable de servir le
+  /// réveil suivant.
+  Future<void> _guard(NativeAlarmEvent event) async {
+    try {
+      await _handle(event);
+    } catch (error, stack) {
+      debugPrint('Événement ${event.state.name} non traité : $error\n$stack');
+    }
   }
 
   @override
@@ -173,6 +193,16 @@ class AlarmEventListener extends AlarmEventApi {
 
     if (event.state == NativeAlarmState.ringing) {
       ref.read(ringingAlarmIdProvider.notifier).state = event.alarmId;
+      return;
+    }
+
+    if (event.state == NativeAlarmState.snoozed) {
+      // Un report n'est pas un dénouement : rien n'entre dans l'historique. Mais l'écran doit
+      // cesser d'annoncer une sonnerie en cours, sans quoi il montre un état que le téléphone
+      // a quitté — et la carte reste rouge pendant que l'appartement est silencieux.
+      if (ringingNow) {
+        ref.read(ringingAlarmIdProvider.notifier).state = null;
+      }
       return;
     }
 
@@ -340,6 +370,36 @@ class AlarmRepository {
     return inserted;
   }
 
+  /// Marque perdus les réveils ponctuels dont l'heure est passée sans dénouement.
+  ///
+  /// Le téléphone était éteint, ou l'application a été tuée : aucun événement terminal n'a été
+  /// émis et le réveil reste `scheduled` avec un déclenchement révolu. Sans ce rattrapage il
+  /// s'affiche indéfiniment comme à venir, avec une heure du passé.
+  Future<int> reconcileMissedAlarms() async {
+    final DateTime now = DateTime.now();
+    final List<Alarm> all = await _database.allAlarms();
+    int repaired = 0;
+    for (final Alarm alarm in all) {
+      if (AlarmSchedule.csvTo(alarm.weekdaysCsv).isNotEmpty) continue;
+      if (const <String>{
+        'completed',
+        'overridden',
+        'failed',
+      }.contains(alarm.state)) {
+        continue;
+      }
+      final DateTime trigger = DateTime.fromMillisecondsSinceEpoch(
+        alarm.triggerAtMs,
+      );
+      if (!now.isAfter(trigger.add(AlarmSchedule.modificationLockBefore))) {
+        continue;
+      }
+      await _database.updateAlarmState(alarm.id, 'failed');
+      repaired++;
+    }
+    return repaired;
+  }
+
   Future<void> delete(Alarm alarm) async {
     if (_modificationLocked(alarm, DateTime.now())) {
       throw StateError(
@@ -427,6 +487,16 @@ class AlarmRepository {
         minute: alarm.minute,
         weekdays: weekdays,
       );
+    } else if (weekdays.isEmpty &&
+        now.isAfter(trigger.add(AlarmSchedule.modificationLockBefore))) {
+      // Ponctuel dont l'heure est passée depuis longtemps sans aucun dénouement : téléphone
+      // éteint à l'heure prévue, ou processus tué. Aucun événement terminal n'arrivera jamais,
+      // et le réveil restait scellé pour toujours — ni modifiable, ni suspendable, ni
+      // supprimable. Le verrou anti-contournement se retournait contre la personne qu'il sert.
+      //
+      // La fenêtre symétrique (deux heures après l'heure prévue) laisse intact le scellement
+      // pendant la sonnerie, le report et la mission : c'est précisément là qu'il doit tenir.
+      return false;
     }
     return AlarmSchedule.isModificationLocked(now: now, triggerAt: trigger);
   }

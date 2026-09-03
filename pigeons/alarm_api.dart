@@ -19,6 +19,12 @@ enum NativeAlarmState {
   completed,
   overridden,
   failed,
+
+  /// Sonnerie reportée : elle reviendra, rien n'est accompli.
+  ///
+  /// Ajouté en fin d'énumération : les valeurs circulent par indice sur le canal, et déplacer
+  /// les précédentes changerait le sens des messages déjà en vol.
+  snoozed,
 }
 
 enum NativeMissionMode { enrollment, precisePlace, skyFallback }
@@ -61,6 +67,7 @@ class NativeProtectionStatus {
     required this.audio,
     required this.modelAvailable,
     required this.drawOverApps,
+    required this.uninstallProtected,
   });
 
   bool exactAlarms;
@@ -71,6 +78,10 @@ class NativeProtectionStatus {
   bool audio;
   bool modelAvailable;
   bool drawOverApps;
+
+  /// Administrateur de l'appareil : Android refuse alors la desinstallation.
+  /// Facultatif, et retirable — sauf pendant un cycle de reveil engage.
+  bool uninstallProtected;
 }
 
 class NativeAlarmEvent {
@@ -135,21 +146,6 @@ class NativeAlarmRun {
   String? message;
 }
 
-/// Réglages du message affiché après la mission.
-class NativeMotivationSettings {
-  NativeMotivationSettings({
-    required this.remoteEnabled,
-    required this.model,
-    required this.hasApiKey,
-  });
-
-  bool remoteEnabled;
-  String model;
-
-  /// La clé elle-même ne remonte jamais à l'interface : seule son existence est exposée.
-  bool hasApiKey;
-}
-
 /// Sonnerie choisie dans le sélecteur système.
 class NativeSoundChoice {
   NativeSoundChoice({required this.uri, required this.label});
@@ -170,6 +166,13 @@ abstract class AlarmNativeApi {
   void delete(String alarmId);
   NativeProtectionStatus getProtectionStatus();
   void openProtectionSettings(String protection);
+
+  /// Retire la protection contre la desinstallation.
+  ///
+  /// Renvoie `false` si un cycle de reveil est engage : sonnerie en cours,
+  /// report en attente, ou mission commencee. C'est precisement le moment ou
+  /// la protection doit tenir.
+  bool releaseUninstallProtection();
   void startMission(String alarmId, NativeMissionMode mode);
   void stopRinging(String alarmId);
   String? consumeLaunchAlarmId();
@@ -181,14 +184,6 @@ abstract class AlarmNativeApi {
   NativeRingingStatus getRingingStatus();
   List<NativeAlarmRun> consumePendingRuns();
   String? consumeLaunchRoute();
-  NativeMotivationSettings getMotivationSettings();
-  void setMotivationRemoteEnabled(bool enabled);
-  void setMotivationModel(String model);
-  void setMotivationApiKey(String? key);
-
-  /// Génère un exemple de message : distant si le service est configuré, local sinon.
-  @async
-  String previewMotivation(String reason);
 
   /// Ouvre le sélecteur de sonnerie d'Android. `null` si la personne annule.
   @async

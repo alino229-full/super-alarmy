@@ -11,13 +11,17 @@ class AlarmReceiver : BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent) {
         val id = intent.getStringExtra(AlarmScheduler.EXTRA_ALARM_ID) ?: return
         val record = AlarmStore(context).get(id) ?: return
+        // Un rappel de report porte l'heure prévue d'origine ; un déclenchement normal la lit
+        // dans l'enregistrement.
+        val scheduledAt = intent.getLongExtra(AlarmService.EXTRA_SCHEDULED_AT, 0L)
+            .takeIf { it > 0L } ?: record.triggerAtEpochMs
 
         // Le service émet lui-même l'événement `RINGING` : il connaît l'heure réelle de départ,
         // l'heure prévue et la durée, indispensables à un historique juste.
         val serviceIntent = Intent(context, AlarmService::class.java).apply {
             action = AlarmService.ACTION_START
             putExtra(AlarmScheduler.EXTRA_ALARM_ID, id)
-            putExtra(AlarmService.EXTRA_SCHEDULED_AT, record.triggerAtEpochMs)
+            putExtra(AlarmService.EXTRA_SCHEDULED_AT, scheduledAt)
         }
         ContextCompat.startForegroundService(context, serviceIntent)
 

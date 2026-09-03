@@ -9,6 +9,7 @@ import 'package:shared_preferences/shared_preferences.dart';
 import '../../app/providers.dart';
 import '../../core/theme/app_theme.dart';
 import '../../native/alarm_api.g.dart';
+import '../alarms/home_shell.dart';
 
 class LaunchGate extends ConsumerStatefulWidget {
   const LaunchGate({super.key});
@@ -33,14 +34,21 @@ class _LaunchGateState extends ConsumerState<LaunchGate> {
     final repository = ref.read(nativeAlarmRepositoryProvider);
 
     unawaited(_drainPendingRuns());
+    final Future<bool> onboardedFuture = _readOnboarded();
 
     String? alarmId;
     String? route;
     NativeRingingStatus? status;
     try {
-      alarmId = await repository.consumeLaunchAlarmId();
-      route = await repository.consumeLaunchRoute();
-      status = await repository.ringingStatus();
+      final List<Object?> startupState =
+          await Future.wait<Object?>(<Future<Object?>>[
+            repository.consumeLaunchAlarmId(),
+            repository.consumeLaunchRoute(),
+            repository.ringingStatus(),
+          ]);
+      alarmId = startupState[0] as String?;
+      route = startupState[1] as String?;
+      status = startupState[2] as NativeRingingStatus;
     } catch (error) {
       debugPrint('Statut natif indisponible au démarrage : $error');
     }
@@ -72,29 +80,40 @@ class _LaunchGateState extends ConsumerState<LaunchGate> {
       return;
     }
 
-    bool onboarded = false;
-    try {
-      final SharedPreferences preferences =
-          await SharedPreferences.getInstance();
-      onboarded = preferences.getBool('onboarding_completed') ?? false;
-    } catch (error) {
-      debugPrint('Préférences illisibles : $error');
-    }
+    final bool onboarded = await onboardedFuture;
     if (!mounted) return;
     context.go(onboarded ? '/home' : '/onboarding');
   }
 
-  Future<void> _drainPendingRuns() async {
+  Future<bool> _readOnboarded() async {
     try {
-      await ref.read(alarmRepositoryProvider).drainPendingRuns();
+      final SharedPreferences preferences =
+          await SharedPreferences.getInstance();
+      return preferences.getBool('onboarding_completed') ?? false;
+    } catch (error) {
+      debugPrint('Préférences illisibles : $error');
+      return false;
+    }
+  }
+
+  Future<void> _drainPendingRuns() async {
+    final AlarmRepository repository = ref.read(alarmRepositoryProvider);
+    try {
+      await repository.drainPendingRuns();
     } catch (error) {
       debugPrint('Historique local non transféré : $error');
+    }
+    // Indépendant du transfert : un réveil manqué pendant que le téléphone était éteint
+    // n'émet aucun dénouement, et resterait sinon scellé à jamais.
+    try {
+      await repository.reconcileMissedAlarms();
+    } catch (error) {
+      debugPrint('Réveils manqués non réconciliés : $error');
     }
   }
 
   @override
-  Widget build(BuildContext context) =>
-      const Scaffold(body: Center(child: CircularProgressIndicator.adaptive()));
+  Widget build(BuildContext context) => const HomeShell();
 }
 
 class OnboardingPage extends ConsumerStatefulWidget {

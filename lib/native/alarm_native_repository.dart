@@ -13,6 +13,13 @@ class AlarmNativeRepository {
       _api.getProtectionStatus();
   Future<void> openProtectionSettings(String protection) =>
       _api.openProtectionSettings(protection);
+
+  /// Retire la protection contre la désinstallation.
+  ///
+  /// Renvoie `false` quand un cycle de réveil est engagé — sonnerie ou report
+  /// en attente : c'est le moment précis où la protection doit tenir.
+  Future<bool> releaseUninstallProtection() =>
+      _api.releaseUninstallProtection();
   Future<void> startMission(String alarmId, NativeMissionMode mode) =>
       _api.startMission(alarmId, mode);
   Future<void> stopRinging(String alarmId) => _api.stopRinging(alarmId);
@@ -32,20 +39,6 @@ class AlarmNativeRepository {
 
   /// Écran demandé par la couche native lors du lancement (sortie d'urgence, repli).
   Future<String?> consumeLaunchRoute() => _api.consumeLaunchRoute();
-
-  /// Réglages du message affiché après la mission.
-  Future<NativeMotivationSettings> motivationSettings() =>
-      _api.getMotivationSettings();
-  Future<void> setMotivationRemoteEnabled(bool enabled) =>
-      _api.setMotivationRemoteEnabled(enabled);
-  Future<void> setMotivationModel(String model) =>
-      _api.setMotivationModel(model);
-
-  /// La clé n'est jamais relue par l'interface : elle part directement au Keystore.
-  Future<void> setMotivationApiKey(String? key) =>
-      _api.setMotivationApiKey(key);
-  Future<String> previewMotivation(String reason) =>
-      _api.previewMotivation(reason);
 
   /// Sélecteur de sonnerie d'Android. `null` si la personne annule.
   Future<NativeSoundChoice?> pickAlarmSound(String currentUri) =>

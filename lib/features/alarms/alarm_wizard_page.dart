@@ -64,9 +64,17 @@ class _AlarmWizardPageState extends ConsumerState<AlarmWizardPage>
     _step = widget.initialStep.clamp(0, _stepTitles.length - 1);
     _pageController = PageController(initialPage: _step);
     _editingAlarmId = widget.editingAlarm?.id ?? widget.editingAlarmId;
-    final AlarmDraft draft = widget.editingAlarm == null
-        ? ref.read(alarmDraftProvider)
-        : alarmDraftFromAlarm(widget.editingAlarm!);
+    // Une création repart d'un brouillon vierge. Sans cela, quitter l'édition d'un autre
+    // réveil par le geste Retour système laissait sa copie de travail dans le fournisseur, et
+    // le « nouveau réveil » suivant s'ouvrait pré-rempli avec les données d'une alarme sans
+    // rapport — raison, repère et missions comprises.
+    final bool creating =
+        widget.editingAlarm == null && _editingAlarmId == null;
+    final AlarmDraft draft = widget.editingAlarm != null
+        ? alarmDraftFromAlarm(widget.editingAlarm!)
+        : creating && widget.initialStep == 0
+        ? AlarmDraftController.initialDraft()
+        : ref.read(alarmDraftProvider);
     _reasonController = TextEditingController(text: draft.reason);
     _labelController = TextEditingController(
       text: draft.referenceLabel.isEmpty ? 'Ma tasse' : draft.referenceLabel,
@@ -1530,9 +1538,23 @@ class _SummaryStep extends StatelessWidget {
       fixedHour: draft.fixedLockHour,
       fixedMinute: draft.fixedLockMinute,
     );
+    // « Demain » était affiché quel que soit le jour : un réveil créé à 6 h pour 7 h le
+    // matin même annonçait le lendemain. Le récapitulatif doit dire la vérité, c'est tout
+    // ce qu'on lui demande.
+    final DateTime today = DateTime(now.year, now.month, now.day);
+    final int daysAhead = DateTime(
+      trigger.year,
+      trigger.month,
+      trigger.day,
+    ).difference(today).inDays;
+    final String when = switch (daysAhead) {
+      0 => 'aujourd’hui',
+      1 => 'demain',
+      _ => 'le ${DateFormat('d MMMM', 'fr_FR').format(trigger)}',
+    };
     return _StepFrame(
       eyebrow: 'RÉCAPITULATIF',
-      title: 'Tout est prêt pour demain.',
+      title: 'Tout est prêt pour $when.',
       body:
           'Relisez maintenant. Vous pourrez encore corriger ce réveil jusqu’à deux heures avant la sonnerie.',
       child: Container(

@@ -208,7 +208,14 @@ enum class NativeAlarmState(val raw: Int) {
   MISSION(3),
   COMPLETED(4),
   OVERRIDDEN(5),
-  FAILED(6);
+  FAILED(6),
+  /**
+   * Sonnerie reportée : elle reviendra, rien n'est accompli.
+   *
+   * Ajouté en fin d'énumération : les valeurs circulent par indice sur le canal, et déplacer
+   * les précédentes changerait le sens des messages déjà en vol.
+   */
+  SNOOZED(7);
 
   companion object {
     fun ofRaw(raw: Int): NativeAlarmState? {
@@ -315,7 +322,12 @@ data class NativeProtectionStatus (
   val camera: Boolean,
   val audio: Boolean,
   val modelAvailable: Boolean,
-  val drawOverApps: Boolean
+  val drawOverApps: Boolean,
+  /**
+   * Administrateur de l'appareil : Android refuse alors la desinstallation.
+   * Facultatif, et retirable — sauf pendant un cycle de reveil engage.
+   */
+  val uninstallProtected: Boolean
 )
  {
   companion object {
@@ -328,7 +340,8 @@ data class NativeProtectionStatus (
       val audio = pigeonVar_list[5] as Boolean
       val modelAvailable = pigeonVar_list[6] as Boolean
       val drawOverApps = pigeonVar_list[7] as Boolean
-      return NativeProtectionStatus(exactAlarms, notifications, fullScreenIntent, batteryOptimizationIgnored, camera, audio, modelAvailable, drawOverApps)
+      val uninstallProtected = pigeonVar_list[8] as Boolean
+      return NativeProtectionStatus(exactAlarms, notifications, fullScreenIntent, batteryOptimizationIgnored, camera, audio, modelAvailable, drawOverApps, uninstallProtected)
     }
   }
   fun toList(): List<Any?> {
@@ -341,6 +354,7 @@ data class NativeProtectionStatus (
       audio,
       modelAvailable,
       drawOverApps,
+      uninstallProtected,
     )
   }
   override fun equals(other: Any?): Boolean {
@@ -351,7 +365,7 @@ data class NativeProtectionStatus (
       return true
     }
     val other = other as NativeProtectionStatus
-    return AlarmApiPigeonUtils.deepEquals(this.exactAlarms, other.exactAlarms) && AlarmApiPigeonUtils.deepEquals(this.notifications, other.notifications) && AlarmApiPigeonUtils.deepEquals(this.fullScreenIntent, other.fullScreenIntent) && AlarmApiPigeonUtils.deepEquals(this.batteryOptimizationIgnored, other.batteryOptimizationIgnored) && AlarmApiPigeonUtils.deepEquals(this.camera, other.camera) && AlarmApiPigeonUtils.deepEquals(this.audio, other.audio) && AlarmApiPigeonUtils.deepEquals(this.modelAvailable, other.modelAvailable) && AlarmApiPigeonUtils.deepEquals(this.drawOverApps, other.drawOverApps)
+    return AlarmApiPigeonUtils.deepEquals(this.exactAlarms, other.exactAlarms) && AlarmApiPigeonUtils.deepEquals(this.notifications, other.notifications) && AlarmApiPigeonUtils.deepEquals(this.fullScreenIntent, other.fullScreenIntent) && AlarmApiPigeonUtils.deepEquals(this.batteryOptimizationIgnored, other.batteryOptimizationIgnored) && AlarmApiPigeonUtils.deepEquals(this.camera, other.camera) && AlarmApiPigeonUtils.deepEquals(this.audio, other.audio) && AlarmApiPigeonUtils.deepEquals(this.modelAvailable, other.modelAvailable) && AlarmApiPigeonUtils.deepEquals(this.drawOverApps, other.drawOverApps) && AlarmApiPigeonUtils.deepEquals(this.uninstallProtected, other.uninstallProtected)
   }
 
   override fun hashCode(): Int {
@@ -364,10 +378,11 @@ data class NativeProtectionStatus (
     result = 31 * result + AlarmApiPigeonUtils.deepHash(this.audio)
     result = 31 * result + AlarmApiPigeonUtils.deepHash(this.modelAvailable)
     result = 31 * result + AlarmApiPigeonUtils.deepHash(this.drawOverApps)
+    result = 31 * result + AlarmApiPigeonUtils.deepHash(this.uninstallProtected)
     return result
   }
   override fun toString(): String {
-    return "NativeProtectionStatus(exactAlarms=$exactAlarms, notifications=$notifications, fullScreenIntent=$fullScreenIntent, batteryOptimizationIgnored=$batteryOptimizationIgnored, camera=$camera, audio=$audio, modelAvailable=$modelAvailable, drawOverApps=$drawOverApps)"
+    return "NativeProtectionStatus(exactAlarms=$exactAlarms, notifications=$notifications, fullScreenIntent=$fullScreenIntent, batteryOptimizationIgnored=$batteryOptimizationIgnored, camera=$camera, audio=$audio, modelAvailable=$modelAvailable, drawOverApps=$drawOverApps, uninstallProtected=$uninstallProtected)"
   }
 }
 
@@ -558,56 +573,6 @@ data class NativeAlarmRun (
 }
 
 /**
- * Réglages du message affiché après la mission.
- *
- * Generated class from Pigeon that represents data sent in messages.
- */
-data class NativeMotivationSettings (
-  val remoteEnabled: Boolean,
-  val model: String,
-  /** La clé elle-même ne remonte jamais à l'interface : seule son existence est exposée. */
-  val hasApiKey: Boolean
-)
- {
-  companion object {
-    fun fromList(pigeonVar_list: List<Any?>): NativeMotivationSettings {
-      val remoteEnabled = pigeonVar_list[0] as Boolean
-      val model = pigeonVar_list[1] as String
-      val hasApiKey = pigeonVar_list[2] as Boolean
-      return NativeMotivationSettings(remoteEnabled, model, hasApiKey)
-    }
-  }
-  fun toList(): List<Any?> {
-    return listOf(
-      remoteEnabled,
-      model,
-      hasApiKey,
-    )
-  }
-  override fun equals(other: Any?): Boolean {
-    if (other == null || other.javaClass != javaClass) {
-      return false
-    }
-    if (this === other) {
-      return true
-    }
-    val other = other as NativeMotivationSettings
-    return AlarmApiPigeonUtils.deepEquals(this.remoteEnabled, other.remoteEnabled) && AlarmApiPigeonUtils.deepEquals(this.model, other.model) && AlarmApiPigeonUtils.deepEquals(this.hasApiKey, other.hasApiKey)
-  }
-
-  override fun hashCode(): Int {
-    var result = javaClass.hashCode()
-    result = 31 * result + AlarmApiPigeonUtils.deepHash(this.remoteEnabled)
-    result = 31 * result + AlarmApiPigeonUtils.deepHash(this.model)
-    result = 31 * result + AlarmApiPigeonUtils.deepHash(this.hasApiKey)
-    return result
-  }
-  override fun toString(): String {
-    return "NativeMotivationSettings(remoteEnabled=$remoteEnabled, model=$model, hasApiKey=$hasApiKey)"
-  }
-}
-
-/**
  * Sonnerie choisie dans le sélecteur système.
  *
  * Generated class from Pigeon that represents data sent in messages.
@@ -691,11 +656,6 @@ private open class AlarmApiPigeonCodec : StandardMessageCodec() {
       }
       136.toByte() -> {
         return (readValue(buffer) as? List<Any?>)?.let {
-          NativeMotivationSettings.fromList(it)
-        }
-      }
-      137.toByte() -> {
-        return (readValue(buffer) as? List<Any?>)?.let {
           NativeSoundChoice.fromList(it)
         }
       }
@@ -732,12 +692,8 @@ private open class AlarmApiPigeonCodec : StandardMessageCodec() {
         stream.write(135)
         writeValue(stream, value.toList())
       }
-      is NativeMotivationSettings -> {
-        stream.write(136)
-        writeValue(stream, value.toList())
-      }
       is NativeSoundChoice -> {
-        stream.write(137)
+        stream.write(136)
         writeValue(stream, value.toList())
       }
       else -> super.writeValue(stream, value)
@@ -756,6 +712,14 @@ interface AlarmNativeApi {
   fun delete(alarmId: String)
   fun getProtectionStatus(): NativeProtectionStatus
   fun openProtectionSettings(protection: String)
+  /**
+   * Retire la protection contre la desinstallation.
+   *
+   * Renvoie `false` si un cycle de reveil est engage : sonnerie en cours,
+   * report en attente, ou mission commencee. C'est precisement le moment ou
+   * la protection doit tenir.
+   */
+  fun releaseUninstallProtection(): Boolean
   fun startMission(alarmId: String, mode: NativeMissionMode)
   fun stopRinging(alarmId: String)
   fun consumeLaunchAlarmId(): String?
@@ -766,12 +730,6 @@ interface AlarmNativeApi {
   fun getRingingStatus(): NativeRingingStatus
   fun consumePendingRuns(): List<NativeAlarmRun>
   fun consumeLaunchRoute(): String?
-  fun getMotivationSettings(): NativeMotivationSettings
-  fun setMotivationRemoteEnabled(enabled: Boolean)
-  fun setMotivationModel(model: String)
-  fun setMotivationApiKey(key: String?)
-  /** Génère un exemple de message : distant si le service est configuré, local sinon. */
-  suspend fun previewMotivation(reason: String): String
   /** Ouvre le sélecteur de sonnerie d'Android. `null` si la personne annule. */
   suspend fun pickAlarmSound(currentUri: String): NativeSoundChoice?
   /** Écoute d'un extrait, avec le volume et la montée progressive du réglage. */
@@ -883,6 +841,21 @@ interface AlarmNativeApi {
             val wrapped: List<Any?> = try {
               api.openProtectionSettings(protectionArg)
               listOf(null)
+            } catch (exception: Throwable) {
+              AlarmApiPigeonUtils.wrapError(exception)
+            }
+            reply.reply(wrapped)
+          }
+        } else {
+          channel.setMessageHandler(null)
+        }
+      }
+      run {
+        val channel = BasicMessageChannel<Any?>(binaryMessenger, "dev.flutter.pigeon.super_alarmy.AlarmNativeApi.releaseUninstallProtection$separatedMessageChannelSuffix", codec)
+        if (api != null) {
+          channel.setMessageHandler { _, reply ->
+            val wrapped: List<Any?> = try {
+              listOf(api.releaseUninstallProtection())
             } catch (exception: Throwable) {
               AlarmApiPigeonUtils.wrapError(exception)
             }
@@ -1033,94 +1006,6 @@ interface AlarmNativeApi {
               AlarmApiPigeonUtils.wrapError(exception)
             }
             reply.reply(wrapped)
-          }
-        } else {
-          channel.setMessageHandler(null)
-        }
-      }
-      run {
-        val channel = BasicMessageChannel<Any?>(binaryMessenger, "dev.flutter.pigeon.super_alarmy.AlarmNativeApi.getMotivationSettings$separatedMessageChannelSuffix", codec)
-        if (api != null) {
-          channel.setMessageHandler { _, reply ->
-            val wrapped: List<Any?> = try {
-              listOf(api.getMotivationSettings())
-            } catch (exception: Throwable) {
-              AlarmApiPigeonUtils.wrapError(exception)
-            }
-            reply.reply(wrapped)
-          }
-        } else {
-          channel.setMessageHandler(null)
-        }
-      }
-      run {
-        val channel = BasicMessageChannel<Any?>(binaryMessenger, "dev.flutter.pigeon.super_alarmy.AlarmNativeApi.setMotivationRemoteEnabled$separatedMessageChannelSuffix", codec)
-        if (api != null) {
-          channel.setMessageHandler { message, reply ->
-            val args = message as List<Any?>
-            val enabledArg = args[0] as Boolean
-            val wrapped: List<Any?> = try {
-              api.setMotivationRemoteEnabled(enabledArg)
-              listOf(null)
-            } catch (exception: Throwable) {
-              AlarmApiPigeonUtils.wrapError(exception)
-            }
-            reply.reply(wrapped)
-          }
-        } else {
-          channel.setMessageHandler(null)
-        }
-      }
-      run {
-        val channel = BasicMessageChannel<Any?>(binaryMessenger, "dev.flutter.pigeon.super_alarmy.AlarmNativeApi.setMotivationModel$separatedMessageChannelSuffix", codec)
-        if (api != null) {
-          channel.setMessageHandler { message, reply ->
-            val args = message as List<Any?>
-            val modelArg = args[0] as String
-            val wrapped: List<Any?> = try {
-              api.setMotivationModel(modelArg)
-              listOf(null)
-            } catch (exception: Throwable) {
-              AlarmApiPigeonUtils.wrapError(exception)
-            }
-            reply.reply(wrapped)
-          }
-        } else {
-          channel.setMessageHandler(null)
-        }
-      }
-      run {
-        val channel = BasicMessageChannel<Any?>(binaryMessenger, "dev.flutter.pigeon.super_alarmy.AlarmNativeApi.setMotivationApiKey$separatedMessageChannelSuffix", codec)
-        if (api != null) {
-          channel.setMessageHandler { message, reply ->
-            val args = message as List<Any?>
-            val keyArg = args[0] as String?
-            val wrapped: List<Any?> = try {
-              api.setMotivationApiKey(keyArg)
-              listOf(null)
-            } catch (exception: Throwable) {
-              AlarmApiPigeonUtils.wrapError(exception)
-            }
-            reply.reply(wrapped)
-          }
-        } else {
-          channel.setMessageHandler(null)
-        }
-      }
-      run {
-        val channel = BasicMessageChannel<Any?>(binaryMessenger, "dev.flutter.pigeon.super_alarmy.AlarmNativeApi.previewMotivation$separatedMessageChannelSuffix", codec)
-        if (api != null) {
-          channel.setMessageHandler { message, reply ->
-            val args = message as List<Any?>
-            val reasonArg = args[0] as String
-            CoroutineScope(Dispatchers.Main).launch {
-              val wrapped: List<Any?> = try {
-                listOf(api.previewMotivation(reasonArg))
-              } catch (exception: Throwable) {
-                AlarmApiPigeonUtils.wrapError(exception)
-              }
-              reply.reply(wrapped)
-            }
           }
         } else {
           channel.setMessageHandler(null)

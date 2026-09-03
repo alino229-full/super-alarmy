@@ -11,8 +11,6 @@ import android.media.AudioAttributes
 import android.media.AudioManager
 import android.media.MediaPlayer
 import android.media.ToneGenerator
-import android.media.RingtoneManager
-import android.net.Uri
 import android.os.Build
 import android.os.Handler
 import android.os.IBinder
@@ -21,14 +19,8 @@ import android.os.PowerManager
 import android.os.VibrationEffect
 import android.os.Vibrator
 import android.os.VibratorManager
-import android.provider.Settings
 import android.speech.tts.TextToSpeech
 import android.util.Log
-import kotlinx.coroutines.CoroutineScope
-import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.SupervisorJob
-import kotlinx.coroutines.cancel
-import kotlinx.coroutines.launch
 import app.superalarmy.super_alarmy.bridge.NativeAlarmEvent
 import app.superalarmy.super_alarmy.bridge.NativeAlarmRun
 import app.superalarmy.super_alarmy.bridge.NativeAlarmState
@@ -37,7 +29,6 @@ import kotlin.math.ceil
 
 class AlarmService : Service() {
     private val handler = Handler(Looper.getMainLooper())
-    private val motivationScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private lateinit var audioManager: AudioManager
     private var mediaPlayer: MediaPlayer? = null
     private var originalAlarmVolume: Int? = null
@@ -51,6 +42,8 @@ class AlarmService : Service() {
     private var speaker: TextToSpeech? = null
     private var speakerReady = false
     private var alarmReason: String = ""
+    private var soundCandidates: List<android.net.Uri> = emptyList()
+    private var soundCandidateIndex = 0
 
     private val foregroundWatchdog = object : Runnable {
         override fun run() {
@@ -131,7 +124,6 @@ class AlarmService : Service() {
 
         launchAlarmUi(alarmId)
         handler.postDelayed(foregroundWatchdog, WATCHDOG_INTERVAL_MS)
-        prepareMotivation(alarmId, record?.reason.orEmpty(), record?.hour, record?.minute)
     }
 
     /**
@@ -149,34 +141,26 @@ class AlarmService : Service() {
         if (AlarmSession.snoozeCount(this, id) >= plan.snoozeMaxRepeats) return
         AlarmSession.registerSnooze(this, id)
         val at = System.currentTimeMillis() + plan.snoozeMinutes * 60_000L
-        AlarmScheduler(this).scheduleSnooze(id, at)
+        AlarmScheduler(this).scheduleSnooze(id, at, scheduledAtMs)
+        // Sans cette annonce, l'interface gardait le réveil en « sonnerie » alors qu'il s'était
+        // tu : un état visible à l'écran mais faux, et aucun moyen de savoir quand ça revient.
+        // `scheduledAtEpochMs` porte l'heure du rappel, `startedAtEpochMs` celle du départ.
+        AlarmEventBridge.send(
+            NativeAlarmEvent(
+                alarmId = id,
+                state = NativeAlarmState.SNOOZED,
+                occurredAtEpochMs = System.currentTimeMillis(),
+                scheduledAtEpochMs = at,
+                startedAtEpochMs = startedAtMs,
+                durationSeconds = AlarmSession.elapsedSeconds(),
+                attempts = AlarmSession.attempts.toLong(),
+                message = null,
+            ),
+        )
         releaseRingingResources()
         AlarmSession.end(this)
         stopForeground(STOP_FOREGROUND_REMOVE)
         stopSelf()
-    }
-
-    /**
-     * Prépare le message du matin pendant la sonnerie.
-     *
-     * La mission dure généralement plusieurs dizaines de secondes : c'est le seul moment où une
-     * génération distante peut aboutir sans jamais faire attendre la personne. En cas d'échec ou
-     * d'absence de réseau, le texte local prend le relais sans que rien ne se voie.
-     */
-    private fun prepareMotivation(alarmId: String, reason: String, hour: Long?, minute: Long?) {
-        val store = MotivationStore(this)
-        store.clearPrepared(alarmId)
-        if (!store.remoteEnabled) return
-        motivationScope.launch {
-            val text = RemoteMotivation.generate(
-                context = applicationContext,
-                reason = reason,
-                hour = (hour ?: 0L).toInt(),
-                minute = (minute ?: 0L).toInt(),
-                secondsToProve = -1,
-            )
-            if (text != null) store.storePrepared(alarmId, text)
-        }
     }
 
     /**
@@ -193,14 +177,28 @@ class AlarmService : Service() {
     }
 
     private fun startSound() {
-        val chosen = soundPlan.soundUri.takeIf { it.isNotBlank() }?.let { raw ->
-            runCatching { Uri.parse(raw) }.getOrNull()
+        soundCandidates = BundledAlarmSound.candidates(this, soundPlan.soundUri)
+        soundCandidateIndex = 0
+        openNextSoundCandidate()
+    }
+
+    /**
+     * Ouvre la sonnerie sans bloquer le thread principal.
+     *
+     * `prepare()` lisait la source ici même, dans `onStartCommand` : une sonnerie choisie chez un
+     * fournisseur de documents — nuage, carte lente, fichier distant — pouvait geler
+     * l'application à la seconde exacte du réveil, et Android tue une application gelée.
+     * `prepareAsync` rend la main immédiatement ; l'échec arrive alors par rappel, d'où cette
+     * chaîne de repli explicite là où une simple boucle suffisait.
+     */
+    private fun openNextSoundCandidate() {
+        val uri = soundCandidates.getOrNull(soundCandidateIndex)
+        if (uri == null) {
+            Log.e(TAG, "Aucune source de sonnerie n'a pu être lue")
+            return
         }
-        val uri: Uri = chosen
-            ?: RingtoneManager.getDefaultUri(RingtoneManager.TYPE_ALARM)
-            ?: RingtoneManager.getDefaultUri(RingtoneManager.TYPE_NOTIFICATION)
-            ?: Settings.System.DEFAULT_ALARM_ALERT_URI
-        mediaPlayer = runCatching {
+        soundCandidateIndex++
+        val player = runCatching {
             MediaPlayer().apply {
                 setAudioAttributes(
                     AudioAttributes.Builder()
@@ -212,10 +210,28 @@ class AlarmService : Service() {
                 isLooping = true
                 val opening = openingFraction().toFloat()
                 setVolume(opening, opening)
-                prepare()
-                start()
+                setOnPreparedListener { prepared -> runCatching { prepared.start() } }
+                setOnErrorListener { failed, what, extra ->
+                    Log.w(TAG, "Sonnerie $uri en échec ($what/$extra), candidat suivant")
+                    // Une erreur arrivée après la libération ne doit rien relancer : la sonnerie
+                    // est déjà terminée, ou une autre source joue.
+                    if (mediaPlayer === failed) {
+                        mediaPlayer = null
+                        runCatching { failed.release() }
+                        openNextSoundCandidate()
+                    }
+                    true
+                }
+                prepareAsync()
             }
-        }.onFailure { error -> Log.e(TAG, "Lecture de la sonnerie impossible", error) }.getOrNull()
+        }.onFailure { error ->
+            Log.w(TAG, "Source de sonnerie indisponible : $uri", error)
+        }.getOrNull()
+        if (player == null) {
+            openNextSoundCandidate()
+            return
+        }
+        mediaPlayer = player
     }
 
     /**
@@ -394,7 +410,7 @@ class AlarmService : Service() {
             // l'historique ne doit pas dépendre de la présence de l'interface au moment de
             // l'arrêt.
             runCatching {
-                AlarmRunStore(this).append(
+                AlarmRunStore.get(this).append(
                     NativeAlarmRun(
                         alarmId = id,
                         scheduledAtEpochMs = if (scheduled > 0L) scheduled else stoppedAt,
@@ -512,7 +528,6 @@ class AlarmService : Service() {
     override fun onDestroy() {
         releaseRingingResources()
         AlarmSession.end(this)
-        motivationScope.cancel()
         super.onDestroy()
     }
 

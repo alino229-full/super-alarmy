@@ -115,6 +115,11 @@ enum NativeAlarmState {
   completed,
   overridden,
   failed,
+  /// Sonnerie reportée : elle reviendra, rien n'est accompli.
+  ///
+  /// Ajouté en fin d'énumération : les valeurs circulent par indice sur le canal, et déplacer
+  /// les précédentes changerait le sens des messages déjà en vol.
+  snoozed,
 }
 
 enum NativeMissionMode {
@@ -228,6 +233,7 @@ class NativeProtectionStatus {
     required this.audio,
     required this.modelAvailable,
     required this.drawOverApps,
+    required this.uninstallProtected,
   });
 
   bool exactAlarms;
@@ -246,6 +252,10 @@ class NativeProtectionStatus {
 
   bool drawOverApps;
 
+  /// Administrateur de l'appareil : Android refuse alors la desinstallation.
+  /// Facultatif, et retirable — sauf pendant un cycle de reveil engage.
+  bool uninstallProtected;
+
   List<Object?> _toList() {
     return <Object?>[
       exactAlarms,
@@ -256,6 +266,7 @@ class NativeProtectionStatus {
       audio,
       modelAvailable,
       drawOverApps,
+      uninstallProtected,
     ];
   }
 
@@ -273,6 +284,7 @@ class NativeProtectionStatus {
       audio: result[5]! as bool,
       modelAvailable: result[6]! as bool,
       drawOverApps: result[7]! as bool,
+      uninstallProtected: result[8]! as bool,
     );
   }
 
@@ -285,7 +297,7 @@ class NativeProtectionStatus {
     if (identical(this, other)) {
       return true;
     }
-    return _deepEquals(exactAlarms, other.exactAlarms) && _deepEquals(notifications, other.notifications) && _deepEquals(fullScreenIntent, other.fullScreenIntent) && _deepEquals(batteryOptimizationIgnored, other.batteryOptimizationIgnored) && _deepEquals(camera, other.camera) && _deepEquals(audio, other.audio) && _deepEquals(modelAvailable, other.modelAvailable) && _deepEquals(drawOverApps, other.drawOverApps);
+    return _deepEquals(exactAlarms, other.exactAlarms) && _deepEquals(notifications, other.notifications) && _deepEquals(fullScreenIntent, other.fullScreenIntent) && _deepEquals(batteryOptimizationIgnored, other.batteryOptimizationIgnored) && _deepEquals(camera, other.camera) && _deepEquals(audio, other.audio) && _deepEquals(modelAvailable, other.modelAvailable) && _deepEquals(drawOverApps, other.drawOverApps) && _deepEquals(uninstallProtected, other.uninstallProtected);
   }
 
   @override
@@ -294,7 +306,7 @@ class NativeProtectionStatus {
 
   @override
   String toString() {
-    return 'NativeProtectionStatus(exactAlarms: $exactAlarms, notifications: $notifications, fullScreenIntent: $fullScreenIntent, batteryOptimizationIgnored: $batteryOptimizationIgnored, camera: $camera, audio: $audio, modelAvailable: $modelAvailable, drawOverApps: $drawOverApps)';
+    return 'NativeProtectionStatus(exactAlarms: $exactAlarms, notifications: $notifications, fullScreenIntent: $fullScreenIntent, batteryOptimizationIgnored: $batteryOptimizationIgnored, camera: $camera, audio: $audio, modelAvailable: $modelAvailable, drawOverApps: $drawOverApps, uninstallProtected: $uninstallProtected)';
   }
 }
 
@@ -522,63 +534,6 @@ class NativeAlarmRun {
   }
 }
 
-/// Réglages du message affiché après la mission.
-class NativeMotivationSettings {
-  NativeMotivationSettings({
-    required this.remoteEnabled,
-    required this.model,
-    required this.hasApiKey,
-  });
-
-  bool remoteEnabled;
-
-  String model;
-
-  /// La clé elle-même ne remonte jamais à l'interface : seule son existence est exposée.
-  bool hasApiKey;
-
-  List<Object?> _toList() {
-    return <Object?>[
-      remoteEnabled,
-      model,
-      hasApiKey,
-    ];
-  }
-
-  Object encode() {
-    return _toList();  }
-
-  static NativeMotivationSettings decode(Object result) {
-    result as List<Object?>;
-    return NativeMotivationSettings(
-      remoteEnabled: result[0]! as bool,
-      model: result[1]! as String,
-      hasApiKey: result[2]! as bool,
-    );
-  }
-
-  @override
-  // ignore: avoid_equals_and_hash_code_on_mutable_classes
-  bool operator ==(Object other) {
-    if (other is! NativeMotivationSettings || other.runtimeType != runtimeType) {
-      return false;
-    }
-    if (identical(this, other)) {
-      return true;
-    }
-    return _deepEquals(remoteEnabled, other.remoteEnabled) && _deepEquals(model, other.model) && _deepEquals(hasApiKey, other.hasApiKey);
-  }
-
-  @override
-  // ignore: avoid_equals_and_hash_code_on_mutable_classes
-  int get hashCode => _deepHash(<Object?>[runtimeType, ..._toList()]);
-
-  @override
-  String toString() {
-    return 'NativeMotivationSettings(remoteEnabled: $remoteEnabled, model: $model, hasApiKey: $hasApiKey)';
-  }
-}
-
 /// Sonnerie choisie dans le sélecteur système.
 class NativeSoundChoice {
   NativeSoundChoice({
@@ -659,11 +614,8 @@ class _PigeonCodec extends StandardMessageCodec {
     }    else if (value is NativeAlarmRun) {
       buffer.putUint8(135);
       writeValue(buffer, value.encode());
-    }    else if (value is NativeMotivationSettings) {
-      buffer.putUint8(136);
-      writeValue(buffer, value.encode());
     }    else if (value is NativeSoundChoice) {
-      buffer.putUint8(137);
+      buffer.putUint8(136);
       writeValue(buffer, value.encode());
     } else {
       super.writeValue(buffer, value);
@@ -690,8 +642,6 @@ class _PigeonCodec extends StandardMessageCodec {
       case 135:
         return NativeAlarmRun.decode(readValue(buffer)!);
       case 136:
-        return NativeMotivationSettings.decode(readValue(buffer)!);
-      case 137:
         return NativeSoundChoice.decode(readValue(buffer)!);
       default:
         return super.readValueOfType(type, buffer);
@@ -821,6 +771,30 @@ class AlarmNativeApi {
         isNullValid: true,
     )
     ;
+  }
+
+  /// Retire la protection contre la desinstallation.
+  ///
+  /// Renvoie `false` si un cycle de reveil est engage : sonnerie en cours,
+  /// report en attente, ou mission commencee. C'est precisement le moment ou
+  /// la protection doit tenir.
+  Future<bool> releaseUninstallProtection() async {
+    final pigeonVar_channelName = 'dev.flutter.pigeon.super_alarmy.AlarmNativeApi.releaseUninstallProtection$pigeonVar_messageChannelSuffix';
+    final pigeonVar_channel = BasicMessageChannel<Object?>(
+      pigeonVar_channelName,
+      pigeonChannelCodec,
+      binaryMessenger: pigeonVar_binaryMessenger,
+    );
+    final Future<Object?> pigeonVar_sendFuture = pigeonVar_channel.send(null);
+    final pigeonVar_replyList = await pigeonVar_sendFuture as List<Object?>?;
+
+    final Object? pigeonVar_replyValue = _extractReplyValueOrThrow(
+        pigeonVar_replyList,
+        pigeonVar_channelName,
+        isNullValid: false,
+    )
+    ;
+    return pigeonVar_replyValue! as bool;
   }
 
   Future<void> startMission(String alarmId, NativeMissionMode mode) async {
@@ -989,99 +963,6 @@ class AlarmNativeApi {
     )
     ;
     return pigeonVar_replyValue as String?;
-  }
-
-  Future<NativeMotivationSettings> getMotivationSettings() async {
-    final pigeonVar_channelName = 'dev.flutter.pigeon.super_alarmy.AlarmNativeApi.getMotivationSettings$pigeonVar_messageChannelSuffix';
-    final pigeonVar_channel = BasicMessageChannel<Object?>(
-      pigeonVar_channelName,
-      pigeonChannelCodec,
-      binaryMessenger: pigeonVar_binaryMessenger,
-    );
-    final Future<Object?> pigeonVar_sendFuture = pigeonVar_channel.send(null);
-    final pigeonVar_replyList = await pigeonVar_sendFuture as List<Object?>?;
-
-    final Object? pigeonVar_replyValue = _extractReplyValueOrThrow(
-        pigeonVar_replyList,
-        pigeonVar_channelName,
-        isNullValid: false,
-    )
-    ;
-    return pigeonVar_replyValue! as NativeMotivationSettings;
-  }
-
-  Future<void> setMotivationRemoteEnabled(bool enabled) async {
-    final pigeonVar_channelName = 'dev.flutter.pigeon.super_alarmy.AlarmNativeApi.setMotivationRemoteEnabled$pigeonVar_messageChannelSuffix';
-    final pigeonVar_channel = BasicMessageChannel<Object?>(
-      pigeonVar_channelName,
-      pigeonChannelCodec,
-      binaryMessenger: pigeonVar_binaryMessenger,
-    );
-    final Future<Object?> pigeonVar_sendFuture = pigeonVar_channel.send(<Object?>[enabled]);
-    final pigeonVar_replyList = await pigeonVar_sendFuture as List<Object?>?;
-
-    _extractReplyValueOrThrow(
-        pigeonVar_replyList,
-        pigeonVar_channelName,
-        isNullValid: true,
-    )
-    ;
-  }
-
-  Future<void> setMotivationModel(String model) async {
-    final pigeonVar_channelName = 'dev.flutter.pigeon.super_alarmy.AlarmNativeApi.setMotivationModel$pigeonVar_messageChannelSuffix';
-    final pigeonVar_channel = BasicMessageChannel<Object?>(
-      pigeonVar_channelName,
-      pigeonChannelCodec,
-      binaryMessenger: pigeonVar_binaryMessenger,
-    );
-    final Future<Object?> pigeonVar_sendFuture = pigeonVar_channel.send(<Object?>[model]);
-    final pigeonVar_replyList = await pigeonVar_sendFuture as List<Object?>?;
-
-    _extractReplyValueOrThrow(
-        pigeonVar_replyList,
-        pigeonVar_channelName,
-        isNullValid: true,
-    )
-    ;
-  }
-
-  Future<void> setMotivationApiKey(String? key) async {
-    final pigeonVar_channelName = 'dev.flutter.pigeon.super_alarmy.AlarmNativeApi.setMotivationApiKey$pigeonVar_messageChannelSuffix';
-    final pigeonVar_channel = BasicMessageChannel<Object?>(
-      pigeonVar_channelName,
-      pigeonChannelCodec,
-      binaryMessenger: pigeonVar_binaryMessenger,
-    );
-    final Future<Object?> pigeonVar_sendFuture = pigeonVar_channel.send(<Object?>[key]);
-    final pigeonVar_replyList = await pigeonVar_sendFuture as List<Object?>?;
-
-    _extractReplyValueOrThrow(
-        pigeonVar_replyList,
-        pigeonVar_channelName,
-        isNullValid: true,
-    )
-    ;
-  }
-
-  /// Génère un exemple de message : distant si le service est configuré, local sinon.
-  Future<String> previewMotivation(String reason) async {
-    final pigeonVar_channelName = 'dev.flutter.pigeon.super_alarmy.AlarmNativeApi.previewMotivation$pigeonVar_messageChannelSuffix';
-    final pigeonVar_channel = BasicMessageChannel<Object?>(
-      pigeonVar_channelName,
-      pigeonChannelCodec,
-      binaryMessenger: pigeonVar_binaryMessenger,
-    );
-    final Future<Object?> pigeonVar_sendFuture = pigeonVar_channel.send(<Object?>[reason]);
-    final pigeonVar_replyList = await pigeonVar_sendFuture as List<Object?>?;
-
-    final Object? pigeonVar_replyValue = _extractReplyValueOrThrow(
-        pigeonVar_replyList,
-        pigeonVar_channelName,
-        isNullValid: false,
-    )
-    ;
-    return pigeonVar_replyValue! as String;
   }
 
   /// Ouvre le sélecteur de sonnerie d'Android. `null` si la personne annule.

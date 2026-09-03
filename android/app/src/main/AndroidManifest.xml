@@ -3,7 +3,6 @@
     <uses-permission android:name="android.permission.ACTIVITY_RECOGNITION" />
     <!-- Uniquement pour le message du matin généré à distance, désactivé par défaut. Aucune
          autre fonction de l'application n'utilise le réseau. -->
-    <uses-permission android:name="android.permission.INTERNET" />
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
     <!-- USE_EXACT_ALARM est accordée d'office aux applications de réveil (API 33+) ;
          SCHEDULE_EXACT_ALARM reste la voie manuelle des versions antérieures. -->
@@ -36,6 +35,7 @@
             android:name=".MainActivity"
             android:exported="true"
             android:launchMode="singleTop"
+            android:screenOrientation="portrait"
             android:taskAffinity=""
             android:theme="@style/LaunchTheme"
             android:configChanges="orientation|keyboardHidden|keyboard|screenSize|smallestScreenSize|locale|layoutDirection|fontScale|screenLayout|density|uiMode"
@@ -84,11 +84,18 @@
             android:showWhenLocked="true"
             android:turnScreenOn="true"
             android:theme="@style/MissionTheme" />
+        <!-- Direct boot : ces trois composants doivent vivre avant le premier
+             déverrouillage. Un téléphone qui redémarre la nuit n'est plus déverrouillé
+             avant la sonnerie ; sans cet attribut, Android ne leur livre rien et le
+             réveil ne sonne pas. Tout ce qu'ils lisent est en stockage protégé par
+             l'appareil (voir BootAwareStorage). -->
         <receiver
             android:name=".AlarmReceiver"
+            android:directBootAware="true"
             android:exported="false" />
         <receiver
             android:name=".SystemRescheduleReceiver"
+            android:directBootAware="true"
             android:enabled="true"
             android:exported="true">
             <intent-filter>
@@ -101,8 +108,25 @@
         </receiver>
         <service
             android:name=".AlarmService"
+            android:directBootAware="true"
             android:exported="false"
             android:foregroundServiceType="mediaPlayback" />
+        <!-- Administrateur de l'appareil : tant qu'il est actif, Android refuse
+             la désinstallation. Le système exige BIND_DEVICE_ADMIN pour
+             garantir que lui seul peut activer ce composant. -->
+        <receiver
+            android:name=".UninstallProtectionAdmin"
+            android:exported="true"
+            android:label="@string/uninstall_protection_label"
+            android:description="@string/uninstall_protection_description"
+            android:permission="android.permission.BIND_DEVICE_ADMIN">
+            <meta-data
+                android:name="android.app.device_admin"
+                android:resource="@xml/uninstall_protection" />
+            <intent-filter>
+                <action android:name="android.app.action.DEVICE_ADMIN_ENABLED" />
+            </intent-filter>
+        </receiver>
         <!-- Don't delete the meta-data below.
              This is used by the Flutter tool to generate GeneratedPluginRegistrant.java -->
         <meta-data

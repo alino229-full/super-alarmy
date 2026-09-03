@@ -175,7 +175,7 @@ object AlarmSession {
     }
 
     private fun runtimePreferences(context: Context) =
-        context.applicationContext.getSharedPreferences(PREFERENCES, Context.MODE_PRIVATE)
+        BootAwareStorage.preferences(context, PREFERENCES)
 
     private const val STALE_AFTER_MS = 2 * 60 * 60 * 1_000L
     private const val PREFERENCES = "super_alarmy_runtime"

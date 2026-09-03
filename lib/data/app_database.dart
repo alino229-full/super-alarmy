@@ -81,6 +81,9 @@ class AppDatabase extends _$AppDatabase {
     alarms,
   )..where((Alarms row) => row.id.equals(id))).getSingleOrNull();
 
+  /// Lecture ponctuelle de tous les réveils, pour les traitements qui ne peuvent pas s'abonner.
+  Future<List<Alarm>> allAlarms() => select(alarms).get();
+
   Future<List<AlarmRun>> recentRuns() =>
       (select(alarmRuns)
             ..orderBy(<OrderingTerm Function(AlarmRuns)>[
@@ -131,24 +134,29 @@ class AppDatabase extends _$AppDatabase {
     final int startedAt = run.startedAtMs.value;
     final String alarmId = run.alarmId.value;
     final String result = run.result.value;
-    final AlarmRun? existing =
-        await (select(alarmRuns)
-              ..where(
-                (AlarmRuns row) =>
-                    row.alarmId.equals(alarmId) &
-                    row.result.equals(result) &
-                    row.startedAtMs.isBiggerOrEqualValue(
-                      startedAt - window.inMilliseconds,
-                    ) &
-                    row.startedAtMs.isSmallerOrEqualValue(
-                      startedAt + window.inMilliseconds,
-                    ),
-              )
-              ..limit(1))
-            .getSingleOrNull();
-    if (existing != null) return false;
-    await into(alarmRuns).insert(run);
-    return true;
+    // Lecture et insertion dans la même transaction : entre les deux, un autre chemin
+    // asynchrone (événement natif, confirmation Flutter) pouvait insérer le même dénouement et
+    // produire le doublon que cette méthode existe précisément pour éviter.
+    return transaction(() async {
+      final AlarmRun? existing =
+          await (select(alarmRuns)
+                ..where(
+                  (AlarmRuns row) =>
+                      row.alarmId.equals(alarmId) &
+                      row.result.equals(result) &
+                      row.startedAtMs.isBiggerOrEqualValue(
+                        startedAt - window.inMilliseconds,
+                      ) &
+                      row.startedAtMs.isSmallerOrEqualValue(
+                        startedAt + window.inMilliseconds,
+                      ),
+                )
+                ..limit(1))
+              .getSingleOrNull();
+      if (existing != null) return false;
+      await into(alarmRuns).insert(run);
+      return true;
+    });
   }
 }
 

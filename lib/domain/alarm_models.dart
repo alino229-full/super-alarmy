@@ -11,6 +11,7 @@ enum AlarmState {
   completed,
   overridden,
   failed,
+  snoozed,
 }
 
 enum StrictLockKind { immediate, oneHourBefore, fixedTime }
@@ -227,14 +228,20 @@ class AlarmSchedule {
     DateTime candidateAt(int offset) =>
         DateTime(now.year, now.month, now.day + offset, hour, minute);
 
-    if (weekdays.isEmpty) {
+    // Second filet, après [csvTo] : cette fonction est appelée pendant la construction de
+    // l'accueil, où une exception vide l'écran au lieu de manquer une donnée.
+    final Set<int> days = weekdays
+        .where((int day) => day >= DateTime.monday && day <= DateTime.sunday)
+        .toSet();
+
+    if (days.isEmpty) {
       final DateTime today = candidateAt(0);
       return today.isAfter(now) ? today : candidateAt(1);
     }
 
     for (int offset = 0; offset <= 7; offset++) {
       final DateTime candidate = candidateAt(offset);
-      if (weekdays.contains(candidate.weekday) && candidate.isAfter(now)) {
+      if (days.contains(candidate.weekday) && candidate.isAfter(now)) {
         return candidate;
       }
     }
@@ -287,10 +294,14 @@ class AlarmSchedule {
   static String csvFrom(Set<int> weekdays) =>
       (weekdays.toList()..sort()).join(',');
 
+  /// Un jour hors 1..7 ne correspond à aucun `DateTime.weekday` : le laisser passer faisait
+  /// échouer [nextOccurrence] par épuisement de la boucle, en pleine construction de l'écran
+  /// d'accueil. La donnée douteuse est écartée à la lecture, pas rattrapée plus loin.
   static Set<int> csvTo(String csv) => csv
       .split(',')
       .map((String value) => int.tryParse(value.trim()))
       .whereType<int>()
+      .where((int day) => day >= DateTime.monday && day <= DateTime.sunday)
       .toSet();
 }
 
@@ -311,22 +322,4 @@ class OverridePhrase {
       .toLowerCase()
       .replaceAll(RegExp(r"[‘’ʼ`´']"), "'")
       .replaceAll(RegExp(r'\s+'), ' ');
-}
-
-class MotivationBank {
-  const MotivationBank._();
-
-  static String forReason(String reason) {
-    final String normalized = reason.toLowerCase();
-    if (normalized.contains('sport') || normalized.contains('courir')) {
-      return 'Les chaussures n’attendent que le premier pas.';
-    }
-    if (normalized.contains('travail') || normalized.contains('bureau')) {
-      return 'Votre matin commence avant votre première réunion.';
-    }
-    if (normalized.contains('étud') || normalized.contains('cours')) {
-      return 'Le calme du matin appartient à votre objectif.';
-    }
-    return 'La raison écrite hier mérite votre présence ce matin.';
-  }
 }

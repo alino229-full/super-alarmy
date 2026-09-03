@@ -9,6 +9,7 @@ enum AlarmCycleState {
   locked,
   ringing,
   mission,
+  snoozed,
   completed,
   issue;
 
@@ -28,6 +29,9 @@ enum AlarmCycleState {
   }) {
     if (!enabled) return AlarmCycleState.suspended;
     if (storedState == 'ringing') return AlarmCycleState.ringing;
+    // Le report n'est ni une sonnerie ni un scellement : l'alarme s'est tue, elle va revenir,
+    // et rien n'est accompli. Sans état propre, la carte annonçait « scellé ».
+    if (storedState == 'snoozed') return AlarmCycleState.snoozed;
     if (storedState == 'mission') return AlarmCycleState.mission;
     if (_terminalStates.contains(storedState) && !recurring) {
       return storedState == 'completed'
@@ -46,6 +50,7 @@ enum AlarmCycleState {
     AlarmCycleState.locked => 'Prochain réveil scellé',
     AlarmCycleState.ringing => 'Réveil en train de sonner',
     AlarmCycleState.mission => 'Mission de réveil en cours',
+    AlarmCycleState.snoozed => 'Réveil reporté, la sonnerie va revenir',
     AlarmCycleState.completed => 'Réveil ponctuel accompli',
     AlarmCycleState.issue => 'Réveil ponctuel non résolu',
   };
@@ -65,6 +70,7 @@ class AlarmCycleIndicator extends StatelessWidget {
       AlarmCycleState.locked => AppColors.amber,
       AlarmCycleState.ringing => AppColors.coral,
       AlarmCycleState.mission => AppColors.cobalt,
+      AlarmCycleState.snoozed => AppColors.amber,
       AlarmCycleState.completed => const Color(0xFF55D79D),
       AlarmCycleState.issue => AppColors.coral,
     };
@@ -74,6 +80,7 @@ class AlarmCycleIndicator extends StatelessWidget {
       AlarmCycleState.locked => Icons.lock_outline_rounded,
       AlarmCycleState.ringing => Icons.notifications_active_rounded,
       AlarmCycleState.mission => Icons.center_focus_strong_rounded,
+      AlarmCycleState.snoozed => Icons.snooze_rounded,
       AlarmCycleState.completed => Icons.verified_rounded,
       AlarmCycleState.issue => Icons.warning_amber_rounded,
     };

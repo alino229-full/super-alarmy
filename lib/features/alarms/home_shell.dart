@@ -23,21 +23,36 @@ class HomeShell extends StatefulWidget {
 
 class _HomeShellState extends State<HomeShell> {
   int _index = 0;
+  final List<Widget?> _pages = <Widget?>[const AlarmsHomePage(), null, null];
+
+  Widget _createPage(int index) => switch (index) {
+    0 => const AlarmsHomePage(),
+    1 => const HistoryPage(),
+    _ => const SettingsPage(),
+  };
+
+  void _selectPage(int value) {
+    if (value == _index) return;
+    setState(() {
+      _pages[value] ??= _createPage(value);
+      _index = value;
+    });
+  }
 
   @override
   Widget build(BuildContext context) {
     // Protection a quitté la barre : c'est un centre de vérification que l'on consulte, pas
-     // une destination quotidienne. Il s'ouvre désormais depuis les réglages.
-    const List<Widget> pages = <Widget>[
-      AlarmsHomePage(),
-      HistoryPage(),
-      SettingsPage(),
-    ];
+    // une destination quotidienne. Il s'ouvre désormais depuis les réglages.
     return Scaffold(
-      body: IndexedStack(index: _index, children: pages),
+      body: IndexedStack(
+        index: _index,
+        children: _pages
+            .map((Widget? page) => page ?? const SizedBox.shrink())
+            .toList(growable: false),
+      ),
       bottomNavigationBar: NavigationBar(
         selectedIndex: _index,
-        onDestinationSelected: (int value) => setState(() => _index = value),
+        onDestinationSelected: _selectPage,
         destinations: const <NavigationDestination>[
           NavigationDestination(
             icon: Icon(Icons.alarm_outlined),
@@ -79,17 +94,7 @@ class AlarmsHomePage extends ConsumerWidget {
                     child: Column(
                       crossAxisAlignment: CrossAxisAlignment.start,
                       children: <Widget>[
-                        Text(
-                          DateFormat(
-                            'EEEE d MMMM',
-                            'fr_FR',
-                          ).format(DateTime.now()).toUpperCase(),
-                          style: Theme.of(context).textTheme.labelMedium
-                              ?.copyWith(
-                                color: AppColors.steel,
-                                letterSpacing: 0.8,
-                              ),
-                        ),
+                        const _TodayLabel(),
                         const SizedBox(height: 7),
                         Text(
                           'Votre prochain\nengagement',
@@ -135,9 +140,9 @@ class AlarmsHomePage extends ConsumerWidget {
                 ),
               );
             },
-            loading: () => const SliverFillRemaining(
-              child: Center(child: CircularProgressIndicator.adaptive()),
-            ),
+            // L'en-tête et la navigation sont déjà utilisables : la première lecture SQLite
+            // complète simplement la liste sans imposer un écran d'attente supplémentaire.
+            loading: () => const SliverToBoxAdapter(child: SizedBox.shrink()),
             error: (Object error, StackTrace stackTrace) => SliverFillRemaining(
               child: Center(
                 child: Text('Impossible de lire les réveils locaux.\n$error'),
@@ -148,6 +153,56 @@ class AlarmsHomePage extends ConsumerWidget {
       ),
     );
   }
+}
+
+/// Date du jour, renouvelée au passage de minuit.
+///
+/// Le libellé était calculé une fois pour toutes à la construction : une application laissée
+/// ouverte pendant la nuit affichait encore la veille au réveil, juste au-dessus de l'heure de
+/// la sonnerie. Le minuteur ne vise que le prochain minuit, pas une seconde de plus.
+class _TodayLabel extends StatefulWidget {
+  const _TodayLabel();
+
+  @override
+  State<_TodayLabel> createState() => _TodayLabelState();
+}
+
+class _TodayLabelState extends State<_TodayLabel> {
+  Timer? _midnight;
+
+  @override
+  void initState() {
+    super.initState();
+    _scheduleMidnight();
+  }
+
+  @override
+  void dispose() {
+    _midnight?.cancel();
+    super.dispose();
+  }
+
+  void _scheduleMidnight() {
+    final DateTime now = DateTime.now();
+    final DateTime tomorrow = DateTime(now.year, now.month, now.day + 1);
+    _midnight?.cancel();
+    _midnight = Timer(
+      tomorrow.difference(now) + const Duration(seconds: 1),
+      () {
+        if (!mounted) return;
+        setState(_scheduleMidnight);
+      },
+    );
+  }
+
+  @override
+  Widget build(BuildContext context) => Text(
+    DateFormat('EEEE d MMMM', 'fr_FR').format(DateTime.now()).toUpperCase(),
+    style: Theme.of(context).textTheme.labelMedium?.copyWith(
+      color: AppColors.steel,
+      letterSpacing: 0.8,
+    ),
+  );
 }
 
 class _AlarmCard extends ConsumerStatefulWidget {
@@ -298,8 +353,15 @@ class _AlarmCardState extends ConsumerState<_AlarmCard> {
     );
     _scheduleStateRefresh(now, lock, trigger);
 
+    // Un ponctuel dont l'heure est passée depuis plus de deux heures sans dénouement ne scelle
+    // plus rien : la sonnerie a eu lieu, ou n'aura jamais lieu. Même règle que dans
+    // `AlarmRepository`, sans quoi la carte resterait verrouillée alors que le dépôt accepte.
+    final bool expired =
+        !recurring &&
+        now.isAfter(trigger.add(AlarmSchedule.modificationLockBefore));
     // Un réveil résolu n'est plus scellé : il doit redevenir supprimable.
-    final bool locked = alarm.enabled && !resolved && !now.isBefore(lock);
+    final bool locked =
+        alarm.enabled && !resolved && !expired && !now.isBefore(lock);
     final String repetition = AlarmSchedule.weekdaysLabel(weekdays);
     final AlarmCycleState cycleState = AlarmCycleState.resolve(
       enabled: alarm.enabled,

@@ -170,12 +170,23 @@ void main() {
       DateTime(2026, 8, 24, 7, 15),
     );
   });
+  test('un jour hors bornes est écarté à la lecture du CSV', () {
+    // Une donnée abîmée ne doit pas atteindre `nextOccurrence`, appelée pendant la
+    // construction de l'accueil : une exception y vide l'écran au lieu de manquer une ligne.
+    expect(AlarmSchedule.csvTo('1,9,3,0,-2'), <int>{1, 3});
+    expect(AlarmSchedule.csvTo('8'), isEmpty);
+  });
 
-  test('la banque motivationnelle reste locale et liée à la raison', () {
+  test('une récurrence entièrement invalide retombe sur le prochain jour', () {
+    final DateTime now = DateTime(2026, 8, 24, 8, 0);
     expect(
-      MotivationBank.forReason('Courir avant le travail'),
-      contains('chaussures'),
+      AlarmSchedule.nextOccurrence(
+        now: now,
+        hour: 7,
+        minute: 0,
+        weekdays: <int>{9},
+      ),
+      DateTime(2026, 8, 25, 7, 0),
     );
-    expect(MotivationBank.forReason('Réviser mon cours'), contains('objectif'));
   });
 }

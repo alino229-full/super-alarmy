@@ -30,6 +30,27 @@ class NextOccurrenceCalculatorTest {
     }
 
     @Test
+    fun `une heure hors bornes ne lève pas d'exception`() {
+        // `withHour` lève `DateTimeException` au-delà de 23, et cette fonction est appelée au
+        // démarrage du téléphone comme à l'instant de sonner : une donnée abîmée doit coûter un
+        // réveil, jamais le processus entier.
+        assertNull(NextOccurrenceCalculator.compute(alarm(25, 0, listOf(1)), 0, zone))
+        assertNull(NextOccurrenceCalculator.compute(alarm(-1, 0, listOf(1)), 0, zone))
+        assertNull(NextOccurrenceCalculator.compute(alarm(7, 60, listOf(1)), 0, zone))
+    }
+
+    @Test
+    fun `un jour de semaine hors bornes est ignoré`() {
+        val after = ZonedDateTime.of(2026, 8, 24, 7, 0, 0, 0, zone).toInstant().toEpochMilli()
+        // 9 n'existe pas : sans filtrage, la boucle s'épuisait sans jamais trouver de candidat.
+        assertNull(NextOccurrenceCalculator.compute(alarm(6, 30, listOf(9)), after, zone))
+        // Un jour valide accompagné d'un jour absurde reste honoré.
+        val actual = NextOccurrenceCalculator.compute(alarm(6, 30, listOf(9, 3)), after, zone)
+        val expected = ZonedDateTime.of(2026, 8, 26, 6, 30, 0, 0, zone).toInstant().toEpochMilli()
+        assertEquals(expected, actual)
+    }
+
+    @Test
     fun `a one shot alarm has no native recurrence`() {
         assertNull(NextOccurrenceCalculator.compute(alarm(7, 0, emptyList()), 0, zone))
     }

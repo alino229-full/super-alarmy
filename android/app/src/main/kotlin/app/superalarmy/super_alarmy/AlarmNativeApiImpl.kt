@@ -20,14 +20,13 @@ import app.superalarmy.super_alarmy.bridge.NativeAlarmRecord
 import app.superalarmy.super_alarmy.bridge.NativeAlarmRun
 import app.superalarmy.super_alarmy.bridge.NativeAlarmState
 import app.superalarmy.super_alarmy.bridge.NativeMissionMode
-import app.superalarmy.super_alarmy.bridge.NativeMotivationSettings
 import app.superalarmy.super_alarmy.bridge.NativeProtectionStatus
 import app.superalarmy.super_alarmy.bridge.NativeRingingStatus
 import app.superalarmy.super_alarmy.bridge.NativeSoundChoice
 
 class AlarmNativeApiImpl(private val activity: MainActivity) : AlarmNativeApi {
     private val scheduler = AlarmScheduler(activity.applicationContext)
-    private val references = MissionReferenceStore(activity.applicationContext)
+    private val references = MissionReferenceStore.get(activity)
 
     override fun schedule(alarm: NativeAlarmRecord) {
         scheduler.schedule(alarm)
@@ -72,7 +71,10 @@ class AlarmNativeApiImpl(private val activity: MainActivity) : AlarmNativeApi {
         val fullScreen = Build.VERSION.SDK_INT < Build.VERSION_CODES.UPSIDE_DOWN_CAKE || notificationManager.canUseFullScreenIntent()
         val battery = powerManager.isIgnoringBatteryOptimizations(activity.packageName)
         val camera = ContextCompat.checkSelfPermission(activity, Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED
-        val model = runCatching { activity.assets.open(MODEL_ASSET_PATH).use { it.available() > 0 } }.getOrDefault(false)
+        // Les deux modèles comptent : la reconnaissance d'objet et la détection de posture. Le
+        // centre annonçait « modèle embarqué » au vu du seul embedder, pendant qu'une mission de
+        // squats pouvait être impossible à accomplir. Une mission insoluble est pire qu'absente.
+        val model = hasAsset(MODEL_ASSET_PATH) && hasAsset(SquatActivity.MODEL_ASSET_PATH)
         // Un volume d'alarme à zéro rend la sonnerie inaudible : `getStreamMaxVolume` était
         // toujours positif et validait donc cette protection à tort.
         val audible = runCatching { audioManager.getStreamVolume(AudioManager.STREAM_ALARM) > 0 }.getOrDefault(false)
@@ -86,8 +88,15 @@ class AlarmNativeApiImpl(private val activity: MainActivity) : AlarmNativeApi {
             audio = audible,
             modelAvailable = model,
             drawOverApps = overlay,
+            uninstallProtected = UninstallProtectionAdmin.isActive(activity),
         )
     }
+
+    private fun hasAsset(path: String): Boolean =
+        runCatching { activity.assets.open(path).use { it.available() > 0 } }.getOrDefault(false)
+
+    override fun releaseUninstallProtection(): Boolean =
+        UninstallProtectionAdmin.release(activity)
 
     override fun openProtectionSettings(protection: String) {
         when (protection) {
@@ -104,6 +113,9 @@ class AlarmNativeApiImpl(private val activity: MainActivity) : AlarmNativeApi {
             "battery" -> activity.startActivity(Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS))
             "audio" -> activity.startActivity(Intent(Settings.ACTION_SOUND_SETTINGS))
             "overlay" -> activity.startActivity(Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION, packageUri()))
+            "uninstall" -> activity.startActivity(
+                UninstallProtectionAdmin.activationIntent(activity),
+            )
             else -> activity.startActivity(Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, packageUri()))
         }
     }
@@ -158,41 +170,9 @@ class AlarmNativeApiImpl(private val activity: MainActivity) : AlarmNativeApi {
     }
 
     override fun consumePendingRuns(): List<NativeAlarmRun> =
-        AlarmRunStore(activity).consume()
+        AlarmRunStore.get(activity).consume()
 
     override fun consumeLaunchRoute(): String? = activity.consumeLaunchRoute()
-
-    override fun getMotivationSettings(): NativeMotivationSettings {
-        val store = MotivationStore(activity)
-        return NativeMotivationSettings(
-            remoteEnabled = store.remoteEnabled,
-            model = store.model,
-            hasApiKey = store.hasApiKey,
-        )
-    }
-
-    override fun setMotivationRemoteEnabled(enabled: Boolean) {
-        MotivationStore(activity).remoteEnabled = enabled
-    }
-
-    override fun setMotivationModel(model: String) {
-        MotivationStore(activity).model = model
-    }
-
-    override fun setMotivationApiKey(key: String?) {
-        MotivationStore(activity).setApiKey(key)
-    }
-
-    override suspend fun previewMotivation(reason: String): String {
-        val store = MotivationStore(activity)
-        val local = MotivationEngine.compose(reason, 7, 0, 42)
-        // Le test doit fonctionner dès qu'une clé existe, avant même d'activer l'option.
-        if (!store.hasApiKey) return local
-        val remote = withContext(Dispatchers.IO) {
-            RemoteMotivation.preview(activity.applicationContext, reason)
-        }
-        return remote ?: local
-    }
 
     override suspend fun pickAlarmSound(currentUri: String): NativeSoundChoice? =
         activity.pickAlarmSound(currentUri)

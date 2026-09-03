@@ -1,40 +1,80 @@
 package app.superalarmy.super_alarmy
 
 import android.content.Context
+import android.util.Log
 import app.superalarmy.super_alarmy.bridge.NativeAlarmRecord
 import org.json.JSONArray
 import org.json.JSONObject
 
+/**
+ * Liste des réveils côté Android, seule source consultée au moment de sonner.
+ *
+ * Deux règles gouvernent ce fichier, et elles priment sur l'élégance :
+ *
+ * 1. **Rien ne s'efface en silence.** Une lecture qui échoue ne doit jamais se transformer en
+ *    écriture vide : c'est ainsi qu'un seul enregistrement abîmé faisait disparaître tous les
+ *    réveils, sans un mot, et que la sonnerie du matin n'arrivait jamais.
+ * 2. **Une donnée inconnue se conserve.** Un enregistrement illisible par cette version — champ
+ *    ajouté depuis, version antérieure réinstallée — est réécrit tel quel plutôt que jeté.
+ *
+ * Le stockage est protégé par l'appareil et non par les identifiants : voir [BootAwareStorage].
+ */
 class AlarmStore(context: Context) {
-    private val preferences = context.getSharedPreferences(PREFERENCES, Context.MODE_PRIVATE)
+    private val preferences = BootAwareStorage.preferences(context, PREFERENCES)
 
-    @Synchronized
-    fun upsert(record: NativeAlarmRecord) {
-        val records = all().associateBy { it.id }.toMutableMap()
+    fun upsert(record: NativeAlarmRecord) = synchronized(LOCK) {
+        val snapshot = readAll()
+        val records = snapshot.records.associateBy { it.id }.toMutableMap()
         records[record.id] = record
-        write(records.values.toList())
+        write(records.values.toList(), snapshot.orphans)
     }
 
-    @Synchronized
-    fun remove(id: String) {
-        write(all().filterNot { it.id == id })
+    fun remove(id: String) = synchronized(LOCK) {
+        val snapshot = readAll()
+        write(snapshot.records.filterNot { it.id == id }, snapshot.orphans)
     }
 
-    @Synchronized
-    fun get(id: String): NativeAlarmRecord? = all().firstOrNull { it.id == id }
+    fun get(id: String): NativeAlarmRecord? = synchronized(LOCK) {
+        readAll().records.firstOrNull { it.id == id }
+    }
 
-    @Synchronized
-    fun all(): List<NativeAlarmRecord> {
+    fun all(): List<NativeAlarmRecord> = synchronized(LOCK) { readAll().records }
+
+    /**
+     * Lecture tolérante : un enregistrement fautif est isolé, pas propagé au reste de la liste.
+     */
+    private fun readAll(): Snapshot {
         val raw = preferences.getString(KEY_RECORDS, "[]") ?: "[]"
-        return runCatching {
-            val array = JSONArray(raw)
-            List(array.length()) { index -> fromJson(array.getJSONObject(index)) }
-        }.getOrElse { emptyList() }
+        val array = runCatching { JSONArray(raw) }.getOrElse { error ->
+            // Le contenu entier est inexploitable. On en garde une copie : perdre des réveils est
+            // grave, mais les perdre sans laisser de trace rend le diagnostic impossible.
+            Log.e(TAG, "Liste des réveils illisible, contenu archivé avant réécriture", error)
+            archiveCorrupted(raw)
+            return Snapshot(emptyList(), emptyList())
+        }
+        val records = ArrayList<NativeAlarmRecord>(array.length())
+        val orphans = ArrayList<JSONObject>()
+        for (index in 0 until array.length()) {
+            val json = runCatching { array.getJSONObject(index) }.getOrNull() ?: continue
+            val record = runCatching { fromJson(json) }.getOrElse { error ->
+                Log.w(TAG, "Réveil n°$index illisible, conservé tel quel et ignoré", error)
+                orphans += json
+                null
+            }
+            if (record != null) records += record
+        }
+        return Snapshot(records, orphans)
     }
 
-    private fun write(records: List<NativeAlarmRecord>) {
+    private fun archiveCorrupted(raw: String) {
+        if (preferences.contains(KEY_CORRUPTED)) return
+        preferences.edit().putString(KEY_CORRUPTED, raw).apply()
+    }
+
+    private fun write(records: List<NativeAlarmRecord>, orphans: List<JSONObject>) {
         val array = JSONArray()
         records.forEach { array.put(toJson(it)) }
+        orphans.forEach { array.put(it) }
         preferences.edit().putString(KEY_RECORDS, array.toString()).apply()
     }
 
@@ -52,18 +92,27 @@ class AlarmStore(context: Context) {
         put("soundPlanJson", record.soundPlanJson)
     }
 
+    /**
+     * Seuls l'identifiant et l'horaire sont exigés : ce sont les seules données sans lesquelles un
+     * réveil n'existe pas. Tout le reste a une valeur de repli, pour qu'un champ ajouté plus tard
+     * ne condamne pas les réveils écrits avant lui.
+     */
     private fun fromJson(json: JSONObject): NativeAlarmRecord {
-        val weekdaysJson = json.getJSONArray("weekdays")
-        val weekdays = List(weekdaysJson.length()) { index -> weekdaysJson.getLong(index) }
+        val weekdaysJson = json.optJSONArray("weekdays")
+        val weekdays = if (weekdaysJson == null) {
+            emptyList()
+        } else {
+            List(weekdaysJson.length()) { index -> weekdaysJson.getLong(index) }
+        }
         return NativeAlarmRecord(
             id = json.getString("id"),
             triggerAtEpochMs = json.getLong("triggerAtEpochMs"),
-            lockAtEpochMs = json.getLong("lockAtEpochMs"),
+            lockAtEpochMs = json.optLong("lockAtEpochMs", json.getLong("triggerAtEpochMs")),
             hour = json.getLong("hour"),
             minute = json.getLong("minute"),
             weekdays = weekdays,
-            reason = json.getString("reason"),
-            referenceLabel = json.getString("referenceLabel"),
+            reason = json.optString("reason", ""),
+            referenceLabel = json.optString("referenceLabel", ""),
             skyFallbackDelayMinutes = json.optLong("skyFallbackDelayMinutes", 5L),
             missionPlanJson = json.optString(
                 "missionPlanJson",
@@ -73,8 +122,25 @@ class AlarmStore(context: Context) {
         )
     }
 
+    private class Snapshot(
+        val records: List<NativeAlarmRecord>,
+        val orphans: List<JSONObject>,
+    )
+
     private companion object {
         const val PREFERENCES = "super_alarmy_native_alarms"
         const val KEY_RECORDS = "records"
+        const val KEY_CORRUPTED = "records_corrupted_backup"
+        const val TAG = "SuperAlarmyStore"
+
+        /**
+         * Verrou commun à toutes les instances.
+         *
+         * `@Synchronized` verrouillait `this`, or ce magasin est construit à neuf dans le
+         * récepteur, le service, l'ordonnanceur et l'interface : quatre verrous distincts qui ne
+         * s'excluaient pas. Deux lire-modifier-écrire pouvaient s'entrelacer sur la donnée la plus
+         * critique de l'application.
+         */
+        val LOCK = Any()
     }
 }
