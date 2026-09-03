@@ -7,7 +7,6 @@ import 'package:shared_preferences/shared_preferences.dart';
 
 import '../../app/providers.dart';
 import '../../core/theme/app_theme.dart';
-import 'motivation_settings.dart';
 
 class SettingsPage extends ConsumerStatefulWidget {
   const SettingsPage({super.key});
@@ -90,8 +89,6 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
         ),
         const SizedBox(height: 18),
         const _ProtectionEntry(),
-        const SizedBox(height: 18),
-        const MotivationSettingsCard(),
         const SizedBox(height: 18),
       ],
     ),

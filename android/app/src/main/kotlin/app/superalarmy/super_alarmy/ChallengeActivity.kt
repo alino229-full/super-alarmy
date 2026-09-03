@@ -37,11 +37,6 @@ import androidx.core.graphics.ColorUtils
 import androidx.core.view.ViewCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
-import kotlinx.coroutines.CoroutineScope
-import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.SupervisorJob
-import kotlinx.coroutines.cancel
-import kotlinx.coroutines.launch
 import kotlin.math.abs
 import kotlin.math.sqrt
 import kotlin.random.Random
@@ -49,7 +44,6 @@ import kotlin.random.Random
 /** Missions sans caméra exécutées entièrement en Kotlin pendant la sonnerie. */
 class ChallengeActivity : ComponentActivity(), SensorEventListener {
     private val handler = Handler(Looper.getMainLooper())
-    private val motivationScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private lateinit var sensorManager: SensorManager
     private lateinit var mission: WakeMissionSpec
     private lateinit var alarmId: String
@@ -609,47 +603,20 @@ class ChallengeActivity : ComponentActivity(), SensorEventListener {
     }
 
     /**
-     * Dernier écran de la chaîne : le texte préparé par l'IA est préféré, mais l'arrêt de
-     * l'alarme ne dépend jamais du réseau. Le générateur local répond immédiatement et varie en
-     * fonction de la raison choisie dans l'assistant.
+     * Dernier écran de la chaîne : une parole d'auteur, tirée de la base embarquée.
+     *
+     * Aucun réseau, aucune génération : le texte est là au moment où la personne lève les yeux,
+     * et la rotation garantit qu'il ne reviendra pas avant les trente réveils suivants.
      */
     private fun showMotivationCompletion(seconds: Long) {
-        val store = MotivationStore(this)
-        val prepared = store.takePrepared(alarmId)
-        val previous = store.lastDelivered()
-        val message = prepared
-            ?.takeUnless { MotivationEngine.sameMessage(it, previous) }
-            ?: MotivationEngine.composeDistinct(
-                alarmReason,
-                alarmHour,
-                alarmMinute,
-                seconds,
-                previous,
-            )
-        store.rememberDelivered(message)
-        val messageView = showCompletion(
+        val quote = QuoteStore(this).takeNext()
+        showCompletion(
             title = "Chaîne accomplie",
-            body = message,
+            body = "« ${quote.text} »",
             reason = alarmReason,
+            attribution = quote.author,
+            footer = if (seconds in 1..600) "Debout en $seconds s" else "Réveil accompli",
         )
-
-        // Si le message distant préparé pendant la sonnerie n'était pas encore arrivé, une
-        // dernière tentative peut remplacer le secours local sans bloquer l'interface.
-        if (prepared == null && store.remoteEnabled) {
-            motivationScope.launch {
-                val late = RemoteMotivation.generate(
-                    context = applicationContext,
-                    reason = alarmReason,
-                    hour = alarmHour,
-                    minute = alarmMinute,
-                    secondsToProve = seconds,
-                )
-                if (late != null && !MotivationEngine.sameMessage(late, message)) {
-                    store.rememberDelivered(late)
-                    runOnUiThread { messageView.text = late }
-                }
-            }
-        }
     }
 
     private fun showCompletion(
@@ -657,6 +624,8 @@ class ChallengeActivity : ComponentActivity(), SensorEventListener {
         body: String,
         continueChain: Boolean = false,
         reason: String = "",
+        attribution: String = "",
+        footer: String = "",
     ): TextView {
         hideKeyboard()
         val root = LinearLayout(this).apply {
@@ -712,6 +681,30 @@ class ChallengeActivity : ComponentActivity(), SensorEventListener {
             setLineSpacing(dp(4).toFloat(), 1f)
         }
         root.addView(bodyView)
+        if (attribution.isNotBlank()) {
+            root.addView(
+                TextView(this).apply {
+                    text = "— $attribution"
+                    setTextColor(STEEL)
+                    textSize = 15f
+                    gravity = Gravity.CENTER
+                    typeface = bodyTypeface
+                    setPadding(0, dp(12), 0, 0)
+                },
+            )
+        }
+        if (footer.isNotBlank()) {
+            root.addView(
+                TextView(this).apply {
+                    text = footer
+                    setTextColor(STEEL)
+                    textSize = 14f
+                    gravity = Gravity.CENTER
+                    typeface = bodyTypeface
+                    setPadding(0, dp(18), 0, 0)
+                },
+            )
+        }
         if (continueChain) {
             root.addView(
                 Button(this).apply {
@@ -767,7 +760,6 @@ class ChallengeActivity : ComponentActivity(), SensorEventListener {
 
     override fun onDestroy() {
         handler.removeCallbacksAndMessages(null)
-        motivationScope.cancel()
         if (::sensorManager.isInitialized) sensorManager.unregisterListener(this)
         super.onDestroy()
     }
