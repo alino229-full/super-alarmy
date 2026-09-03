@@ -5,6 +5,7 @@ import android.content.Intent
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.graphics.Color
+import android.graphics.Rect
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
 import android.hardware.Sensor
@@ -47,14 +48,12 @@ import com.google.mlkit.vision.common.InputImage
 import com.google.mlkit.vision.label.ImageLabeler
 import com.google.mlkit.vision.label.ImageLabeling
 import com.google.mlkit.vision.label.defaults.ImageLabelerOptions
+import com.google.mlkit.vision.objects.ObjectDetection
+import com.google.mlkit.vision.objects.ObjectDetector
+import com.google.mlkit.vision.objects.defaults.ObjectDetectorOptions
 import java.io.ByteArrayOutputStream
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
-import kotlinx.coroutines.CoroutineScope
-import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.SupervisorJob
-import kotlinx.coroutines.cancel
-import kotlinx.coroutines.launch
 import kotlin.math.abs
 import kotlin.math.sqrt
 
@@ -76,10 +75,10 @@ class MissionActivity : ComponentActivity(), SensorEventListener {
     private lateinit var cameraExecutor: ExecutorService
     private lateinit var sensorManager: SensorManager
     private val handler = Handler(Looper.getMainLooper())
-    private val motivationScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private var imageEmbedder: ImageEmbedder? = null
     private var imageLabeler: ImageLabeler? = null
-    private val referenceStore by lazy { MissionReferenceStore(applicationContext) }
+    private var objectDetector: ObjectDetector? = null
+    private val referenceStore by lazy { MissionReferenceStore.get(this) }
 
     private lateinit var alarmId: String
     private var mode: NativeMissionMode = NativeMissionMode.PRECISE_PLACE
@@ -91,6 +90,15 @@ class MissionActivity : ComponentActivity(), SensorEventListener {
     private var hasReference = false
     private var latestEmbedding: FloatArray? = null
     private var latestBitmap: Bitmap? = null
+
+    /**
+     * Meilleure similarité de la dernière frame analysée en mission repère.
+     *
+     * Alimente seul la consigne du matin : sans défi gyroscopique, c'est ce score qui dit à
+     * l'écran si l'objet est aperçu ou encore cherché.
+     */
+    private var lastScoreTraceAt = 0L
+    private var lastVerifyScore = -1.0
     private var challenge: MotionChallenge = MOTION_CHALLENGES.random()
     private var lastMotionAtMs = 0L
     private var upwardOrientation = false
@@ -100,6 +108,16 @@ class MissionActivity : ComponentActivity(), SensorEventListener {
     private var lastAnalysisAt = 0L
     private var processing = false
     private var finished = false
+
+    /**
+     * Rotation cumulée depuis la dernière capture d'enrôlement, en radians.
+     *
+     * Cinq empreintes prises sans bouger ne décrivent qu'une seule vue : imposer un changement
+     * d'angle entre deux captures rend la référence réellement plurielle.
+     */
+    private var rotationAccumulatorRad = 0f
+    private var lastGyroTimestampNs = 0L
+    private var capturingEnrollment = false
 
     private val ticker = object : Runnable {
         override fun run() {
@@ -148,7 +166,7 @@ class MissionActivity : ComponentActivity(), SensorEventListener {
         buildUi(record?.hour, record?.minute, record?.reason)
         setupSensors()
         if (mode != NativeMissionMode.SKY_FALLBACK && !setupEmbedder()) return
-        if (mode == NativeMissionMode.SKY_FALLBACK) createLabeler()
+        if (mode == NativeMissionMode.SKY_FALLBACK) createLabeler() else createObjectDetector()
         cameraExecutor = Executors.newSingleThreadExecutor()
         startCamera()
         handler.post(ticker)
@@ -298,7 +316,9 @@ class MissionActivity : ComponentActivity(), SensorEventListener {
             gravity = Gravity.CENTER
             setPadding(0, dp(14), 0, dp(14))
         }
-        repeat(REQUIRED_MATCHES) { index ->
+        // Autant de pastilles que l'étape la plus exigeante : le mode peut changer en pleine
+        // mission (repli vers le ciel), et refreshChrome n'affiche que celles du mode en cours.
+        repeat(maxOf(MIN_ENROLLMENT_CAPTURES, SKY_REQUIRED, REQUIRED_MATCHES)) { index ->
             dotsRow.addView(
                 View(this).apply {
                     background = GradientDrawable().apply {
@@ -437,7 +457,8 @@ class MissionActivity : ComponentActivity(), SensorEventListener {
             mode == NativeMissionMode.ENROLLMENT -> when {
                 enrollmentCount >= MIN_ENROLLMENT_CAPTURES -> "$enrollmentCount vues · prêt"
                 !moving -> challenge.label
-                else -> "Cadrez, puis enregistrez"
+                enrollmentCount > 0 && !angleVariationSatisfied() -> "Changez d'angle"
+                else -> "Cadrez $referenceLabel dans le viseur"
             }
             mode == NativeMissionMode.SKY_FALLBACK -> when {
                 !upwardOrientation -> "Visez le ciel"
@@ -445,9 +466,13 @@ class MissionActivity : ComponentActivity(), SensorEventListener {
                 else -> "${skyFrames.count { it }} / $SKY_REQUIRED"
             }
             !hasReference -> "Repère absent · ciel dans ${countdown()}"
-            consecutiveMatches > 0 -> "$consecutiveMatches / $REQUIRED_MATCHES"
-            !moving -> challenge.label
-            else -> "Montrez $referenceLabel"
+            else -> PlaceMatchPolicy.prompt(
+                referenceLabel = referenceLabel,
+                consecutive = consecutiveMatches,
+                lastScore = lastVerifyScore,
+                threshold = referenceStore.getThreshold(alarmId),
+                required = REQUIRED_MATCHES,
+            )
         }
 
         val matches = when (mode) {
@@ -455,10 +480,19 @@ class MissionActivity : ComponentActivity(), SensorEventListener {
             NativeMissionMode.SKY_FALLBACK -> skyFrames.count { it }
             else -> consecutiveMatches
         }
+        val steps = when (mode) {
+            NativeMissionMode.ENROLLMENT -> MIN_ENROLLMENT_CAPTURES
+            NativeMissionMode.SKY_FALLBACK -> SKY_REQUIRED
+            else -> REQUIRED_MATCHES
+        }
+        // Une étape unique n'a pas de progression à montrer : la rangée disparaît plutôt que
+        // d'allumer une pastille à l'instant précis où l'écran bascule sur l'accompli.
+        dotsRow.visibility = if (steps > 1) View.VISIBLE else View.GONE
         for (index in 0 until dotsRow.childCount) {
-            val filled = index < matches
-            (dotsRow.getChildAt(index).background as GradientDrawable)
-                .setColor(if (filled) COBALT else DIVIDER)
+            val dot = dotsRow.getChildAt(index)
+            dot.visibility = if (index < steps) View.VISIBLE else View.GONE
+            (dot.background as GradientDrawable)
+                .setColor(if (index < matches) COBALT else DIVIDER)
         }
 
         if (mode == NativeMissionMode.ENROLLMENT) {
@@ -490,6 +524,7 @@ class MissionActivity : ComponentActivity(), SensorEventListener {
         mode = NativeMissionMode.SKY_FALLBACK
         skyFrames.clear()
         consecutiveMatches = 0
+        lastVerifyScore = -1.0
         rerollChallenge()
         createLabeler()
         refreshChrome()
@@ -499,6 +534,21 @@ class MissionActivity : ComponentActivity(), SensorEventListener {
         if (imageLabeler != null) return
         imageLabeler = ImageLabeling.getClient(
             ImageLabelerOptions.Builder().setConfidenceThreshold(0.60f).build(),
+        )
+    }
+
+    /**
+     * Détecteur d'objets embarqué : modèle de base inclus dans ML Kit, aucun téléchargement.
+     *
+     * Il ne nomme pas l'objet — il le localise. C'est sa boîte qui délimite le recadrage avant
+     * comparaison d'empreintes ; sans détection, le carré central du viseur prend le relais.
+     */
+    private fun createObjectDetector() {
+        if (objectDetector != null) return
+        objectDetector = ObjectDetection.getClient(
+            ObjectDetectorOptions.Builder()
+                .setDetectorMode(ObjectDetectorOptions.SINGLE_IMAGE_MODE)
+                .build(),
         )
     }
 
@@ -600,7 +650,7 @@ class MissionActivity : ComponentActivity(), SensorEventListener {
                     asyncPending = submitted
                 }
                 NativeMissionMode.ENROLLMENT -> {
-                    latestEmbedding = embed(bitmap)
+                    latestEmbedding = embedCenterSquare(bitmap)
                     swapEnrollmentBitmap(bitmap)
                     bitmapRetained = true
                     runOnUiThread {
@@ -608,7 +658,13 @@ class MissionActivity : ComponentActivity(), SensorEventListener {
                         refreshChrome()
                     }
                 }
-                else -> validatePlace(embed(bitmap))
+                else -> {
+                    // La comparaison attend la localisation de l'objet : la frame reste retenue
+                    // jusqu'à ce que scorePlace ait fini, comme pour la labellisation ciel.
+                    bitmapRetained = true
+                    asyncPending = true
+                    locateThenScore(bitmap)
+                }
             }
         } catch (error: Throwable) {
             Log.w(TAG, "Analyse interrompue", error)
@@ -628,27 +684,145 @@ class MissionActivity : ComponentActivity(), SensorEventListener {
             .floatEmbedding()
     }
 
+    /**
+     * Empreinte du carré central du viseur.
+     *
+     * Elle n'arme que le bouton d'enrôlement : la vue réellement mémorisée est recalculée au
+     * moment de la capture, sur le meilleur recadrage disponible.
+     */
+    private fun embedCenterSquare(bitmap: Bitmap): FloatArray? {
+        val region = CropMath.centerSquare(bitmap.width, bitmap.height, CENTER_CROP_COVERAGE)
+            ?: return null
+        return runCatching {
+            val crop = Bitmap.createBitmap(bitmap, region.left, region.top, region.width, region.height)
+            try {
+                embed(crop)
+            } finally {
+                crop.recycle()
+            }
+        }.getOrNull()
+    }
+
+    /**
+     * Localise l'objet avec le détecteur embarqué, puis ne compare que lui.
+     *
+     * C'est la correction centrale : une empreinte de scène complète compare aussi la table, le
+     * mur et la lumière — dès que l'objet bouge, elle s'effondre. Ici, chaque frame produit
+     * plusieurs recadrages candidats (objets détectés, puis carré central du viseur en dernier
+     * recours) et le meilleur score gagne : la comparaison cherche l'objet là où il se trouve
+     * maintenant, au lieu de juger un décor qui a changé.
+     */
+    private fun locateThenScore(bitmap: Bitmap) {
+        val detector = objectDetector
+        if (detector == null) {
+            scorePlace(bitmap, emptyList())
+            return
+        }
+        detector.process(InputImage.fromBitmap(bitmap, 0))
+            .addOnSuccessListener { objects ->
+                runOnAnalyzer { scorePlace(bitmap, objects.map { it.boundingBox }) }
+            }
+            .addOnFailureListener { error ->
+                Log.w(TAG, "Localisation impossible : cadrage central seul", error)
+                runOnAnalyzer { scorePlace(bitmap, emptyList()) }
+            }
+    }
+
+    /**
+     * Exécute sur le fil de l'analyseur, même si l'écran se ferme entre-temps.
+     *
+     * Un rappel ML Kit qui survitrait à l'activité ne doit ni planter sur un exécuteur éteint,
+     * ni laisser une frame retenue : chaque sortie passe par [finishAnalysisFrame].
+     */
+    private fun runOnAnalyzer(block: () -> Unit) {
+        if (finished || isFinishing) {
+            processing = false
+            return
+        }
+        runCatching { cameraExecutor.execute(block) }
+            .onFailure { error ->
+                Log.w(TAG, "Analyse arrêtée", error)
+                processing = false
+            }
+    }
+
+    /**
+     * Compare les recadrages de la frame aux références, puis fait avancer la série de preuves.
+     *
+     * La validation du matin ne réclame aucun mouvement : elle cherche l'objet parmi **toutes**
+     * les vues enrôlées (chaque recadrage candidat est confronté à chaque empreinte et le meilleur
+     * score gagne). Un objet vu de face, de biais ou déplacé reste reconnu par la vue qui lui
+     * correspond ; trois frames consécutives au-dessus du seuil valident la preuve.
+     */
+    private fun scorePlace(bitmap: Bitmap, boxes: List<Rect>) {
+        try {
+            val references = referenceStore.getEmbeddings(alarmId)
+            if (references.isEmpty()) {
+                hasReference = false
+                return
+            }
+            val threshold = referenceStore.getThreshold(alarmId)
+            val regions = CropMath.candidateRegions(
+                imageWidth = bitmap.width,
+                imageHeight = bitmap.height,
+                boxes = boxes.map { CropMath.Box(it.left, it.top, it.right, it.bottom) },
+                maxBoxes = MAX_CROP_CANDIDATES,
+                centerCoverage = CENTER_CROP_COVERAGE,
+                boxPaddingFraction = DETECTION_PADDING_FRACTION,
+            )
+            var bestScore = -1.0
+            for (region in regions) {
+                val crop = runCatching {
+                    Bitmap.createBitmap(bitmap, region.left, region.top, region.width, region.height)
+                }.getOrNull() ?: continue
+                val embedding = runCatching { embed(crop) }.getOrNull()
+                crop.recycle()
+                if (embedding == null) continue
+                val score = references.maxOf { EmbeddingMath.cosine(embedding, it) }
+                if (score > bestScore) bestScore = score
+            }
+            if (bestScore < 0) return
+            lastVerifyScore = bestScore
+            // De quoi calibrer sur le terrain plutôt qu'à l'aveugle :
+            // `adb logcat -s SuperAlarmyMission`.
+            if (SystemClock.elapsedRealtime() - lastScoreTraceAt > SCORE_TRACE_INTERVAL_MS) {
+                lastScoreTraceAt = SystemClock.elapsedRealtime()
+                Log.d(
+                    TAG,
+                    String.format(
+                        "score %.3f · seuil %.3f · %d recadrage(s) · %d référence(s) · série %d",
+                        bestScore,
+                        threshold,
+                        regions.size,
+                        references.size,
+                        consecutiveMatches,
+                    ),
+                )
+            }
+            val previous = consecutiveMatches
+            // Aucun défi gyroscopique ici : les vues enrôlées sous des angles différents au coucher
+            // rendent une fixation immobile reconnaissable. La série de frames consécutives porte
+            // seule l'exigence anti-fraude.
+            consecutiveMatches = PlaceMatchPolicy.nextConsecutive(previous, bestScore, threshold)
+            runOnUiThread { refreshChrome() }
+            if (consecutiveMatches >= REQUIRED_MATCHES) completeMission()
+        } catch (error: Throwable) {
+            Log.w(TAG, "Validation interrompue", error)
+        } finally {
+            finishAnalysisFrame(bitmap)
+        }
+    }
+
+    /** Libère la frame analysée et rouvre l'analyseur, quel que soit le chemin de sortie. */
+    private fun finishAnalysisFrame(bitmap: Bitmap) {
+        if (!bitmap.isRecycled) bitmap.recycle()
+        runOnUiThread { processing = false }
+    }
+
     private fun swapEnrollmentBitmap(bitmap: Bitmap) {
         val previous = latestBitmap
         latestBitmap = bitmap
         if (previous !== bitmap) previous?.recycle()
-    }
-
-    private fun validatePlace(embedding: FloatArray) {
-        val references = referenceStore.getEmbeddings(alarmId)
-        if (references.isEmpty()) {
-            hasReference = false
-            runOnUiThread { refreshChrome() }
-            return
-        }
-        val score = references.maxOf { EmbeddingMath.cosine(embedding, it) }
-        val threshold = referenceStore.getThreshold(alarmId)
-        val moving = motionSatisfied()
-        val previous = consecutiveMatches
-        consecutiveMatches = if (moving && score >= threshold) consecutiveMatches + 1 else 0
-        if (previous > 0 && consecutiveMatches == 0) rerollChallenge()
-        runOnUiThread { refreshChrome() }
-        if (consecutiveMatches >= REQUIRED_MATCHES) completeMission()
     }
 
     /** Retourne `true` lorsque ML Kit a pris la charge du bitmap et le libérera lui-même. */
@@ -681,23 +855,118 @@ class MissionActivity : ComponentActivity(), SensorEventListener {
             finish()
             return
         }
-        val embedding = latestEmbedding ?: return
+        if (capturingEnrollment || latestEmbedding == null) return
         if (!motionSatisfied()) {
             statusText.text = challenge.label
             return
         }
-        val thumbnail = latestBitmap?.takeIf { !it.isRecycled }?.let { bitmap ->
-            ByteArrayOutputStream().use { stream ->
-                bitmap.compress(Bitmap.CompressFormat.JPEG, 68, stream)
+        if (enrollmentCount > 0 && !angleVariationSatisfied()) {
+            statusText.text = "Changez d'angle"
+            return
+        }
+        // Copie défensive : l'analyseur recycle latestBitmap en continu pendant la capture.
+        val source = latestBitmap?.takeIf { !it.isRecycled }
+            ?.let { runCatching { it.copy(Bitmap.Config.ARGB_8888, false) }.getOrNull() }
+            ?: return
+        capturingEnrollment = true
+        captureButton.isEnabled = false
+        locateThenEnroll(source)
+    }
+
+    /**
+     * Même localisation que pour la mission : on enrôle l'objet seul, jamais le décor derrière
+     * lui. Une référence d'objet recadré reste reconnaissable quand l'objet change de table,
+     * de lumière ou d'angle — ce qu'une référence de scène complète ne permettait pas.
+     */
+    private fun locateThenEnroll(source: Bitmap) {
+        val detector = objectDetector
+        if (detector == null) {
+            storeEnrollment(source, emptyList())
+            return
+        }
+        detector.process(InputImage.fromBitmap(source, 0))
+            .addOnSuccessListener { objects ->
+                runOnAnalyzer { storeEnrollment(source, objects.map { it.boundingBox }) }
+            }
+            .addOnFailureListener { error ->
+                Log.w(TAG, "Localisation impossible : cadrage central", error)
+                runOnAnalyzer { storeEnrollment(source, emptyList()) }
+            }
+    }
+
+    /**
+     * Mémorise **tous** les recadrages candidats de la frame, pas seulement le meilleur.
+     *
+     * Le détecteur d'objets ne se comporte pas de la même façon le soir et au réveil : un petit
+     * objet repéré en pleine lumière peut passer inaperçu à sept heures. Si le soir n'a retenu
+     * que la boîte de l'objet et que le matin ne produit que le carré central, la comparaison
+     * oppose un objet détouré à une scène entière et s'effondre, quel que soit le seuil.
+     *
+     * En conservant les deux familles — objet détouré et carré central — le matin trouve
+     * toujours une référence de même nature à laquelle se comparer.
+     */
+    private fun storeEnrollment(source: Bitmap, boxes: List<Rect>) {
+        try {
+            val regions = CropMath.candidateRegions(
+                imageWidth = source.width,
+                imageHeight = source.height,
+                boxes = boxes.map { CropMath.Box(it.left, it.top, it.right, it.bottom) },
+                maxBoxes = 1,
+                centerCoverage = CENTER_CROP_COVERAGE,
+                boxPaddingFraction = DETECTION_PADDING_FRACTION,
+            )
+            if (regions.isEmpty()) return
+            val region = regions.first()
+            val crop = Bitmap.createBitmap(
+                source,
+                region.left,
+                region.top,
+                region.width,
+                region.height,
+            )
+            val embedding = runCatching { embed(crop) }.getOrNull()
+            val thumbnail = ByteArrayOutputStream().use { stream ->
+                crop.compress(Bitmap.CompressFormat.JPEG, 68, stream)
                 stream.toByteArray()
             }
+            crop.recycle()
+            if (embedding == null) return
+            referenceStore.appendEmbedding(MissionReferenceStore.DRAFT_ID, embedding, thumbnail)
+            // Les recadrages suivants enrichissent la référence sans changer la vignette.
+            for (extra in regions.drop(1)) {
+                val extraCrop = runCatching {
+                    Bitmap.createBitmap(source, extra.left, extra.top, extra.width, extra.height)
+                }.getOrNull() ?: continue
+                val extraEmbedding = runCatching { embed(extraCrop) }.getOrNull()
+                extraCrop.recycle()
+                if (extraEmbedding != null) {
+                    referenceStore.appendEmbedding(
+                        MissionReferenceStore.DRAFT_ID,
+                        extraEmbedding,
+                        null,
+                    )
+                }
+            }
+            enrollmentCount = referenceStore.count(MissionReferenceStore.DRAFT_ID)
+            rotationAccumulatorRad = 0f
+            rerollChallenge()
+            runOnUiThread { refreshChrome() }
+        } catch (error: Throwable) {
+            Log.w(TAG, "Capture impossible", error)
+        } finally {
+            source.recycle()
+            capturingEnrollment = false
+            runOnUiThread {
+                captureButton.isEnabled = !finished
+                refreshChrome()
+                if (enrollmentCount >= MAX_ENROLLMENT_CAPTURES) finish()
+            }
         }
-        referenceStore.appendEmbedding(MissionReferenceStore.DRAFT_ID, embedding, thumbnail)
-        enrollmentCount = referenceStore.count(MissionReferenceStore.DRAFT_ID)
-        rerollChallenge()
-        refreshChrome()
-        if (enrollmentCount >= MAX_ENROLLMENT_CAPTURES) finish()
     }
+
+    /** Rotation cumulée suffisante depuis la dernière vue enrôlée. */
+    private fun angleVariationSatisfied(): Boolean =
+        rotationAccumulatorRad >= MIN_CAPTURE_ROTATION_RAD
 
     private fun completeMission() {
         if (finished) return
@@ -787,24 +1056,12 @@ class MissionActivity : ComponentActivity(), SensorEventListener {
     /**
      * Écran de fin.
      *
-     * Le texte est déjà prêt : soit celui préparé pendant la sonnerie par le générateur distant,
-     * soit celui composé localement. Rien n'est calculé pendant que la personne attend.
+     * Une parole d'auteur, tirée de la base embarquée : rien n'est calculé ni téléchargé pendant
+     * que la personne attend, et la rotation écarte cette parole des trente réveils suivants.
      */
     private fun showMotivation(seconds: Long) {
         runCatching { cameraProvider?.unbindAll() }
-        val store = MotivationStore(this)
-        val prepared = store.takePrepared(alarmId)
-        val previous = store.lastDelivered()
-        val message = prepared
-            ?.takeUnless { MotivationEngine.sameMessage(it, previous) }
-            ?: MotivationEngine.composeDistinct(
-                alarmReason,
-                alarmHour,
-                alarmMinute,
-                seconds,
-                previous,
-            )
-        store.rememberDelivered(message)
+        val quote = QuoteStore(this).takeNext()
 
         val root = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
@@ -846,7 +1103,7 @@ class MissionActivity : ComponentActivity(), SensorEventListener {
         }
 
         val messageView = TextView(this).apply {
-            text = message
+            text = "« ${quote.text} »"
             setTextColor(CHALK)
             textSize = 25f
             typeface = Typeface.DEFAULT_BOLD
@@ -855,6 +1112,16 @@ class MissionActivity : ComponentActivity(), SensorEventListener {
             setPadding(0, dp(18), 0, dp(18))
         }
         root.addView(messageView)
+
+        root.addView(
+            TextView(this).apply {
+                text = "— ${quote.author}"
+                setTextColor(STEEL)
+                textSize = 15f
+                gravity = Gravity.CENTER
+                setPadding(0, 0, 0, dp(6))
+            },
+        )
 
         root.addView(
             TextView(this).apply {
@@ -882,23 +1149,6 @@ class MissionActivity : ComponentActivity(), SensorEventListener {
             .show(WindowInsetsCompat.Type.systemBars())
         window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
 
-        // Le message n'était pas prêt à temps : une dernière tentative peut encore le remplacer,
-        // sans jamais retarder l'affichage.
-        if (prepared == null && store.remoteEnabled) {
-            motivationScope.launch {
-                val late = RemoteMotivation.generate(
-                    context = applicationContext,
-                    reason = alarmReason,
-                    hour = alarmHour,
-                    minute = alarmMinute,
-                    secondsToProve = seconds,
-                )
-                if (late != null && !MotivationEngine.sameMessage(late, message)) {
-                    store.rememberDelivered(late)
-                    runOnUiThread { messageView.text = late }
-                }
-            }
-        }
 
         // Garde-fou : l'écran ne doit pas rester indéfiniment allumé si personne ne le referme.
         handler.postDelayed({ if (!isFinishing) finish() }, AUTO_CLOSE_MS)
@@ -919,8 +1169,17 @@ class MissionActivity : ComponentActivity(), SensorEventListener {
     override fun onSensorChanged(event: SensorEvent) {
         when (event.sensor.type) {
             Sensor.TYPE_GYROSCOPE -> {
-                val onAxis = abs(event.values[challenge.axis])
+                // Intégration de la vitesse angulaire : mesure combien le téléphone a tourné
+                // depuis la dernière capture, plafonnée aux valeurs physiquement plausibles.
+                val nowNs = event.timestamp
                 val magnitude = sqrt(event.values.sumOf { (it * it).toDouble() })
+                if (magnitude < MAX_PLAUSIBLE_RATE && lastGyroTimestampNs > 0L) {
+                    val deltaSeconds =
+                        ((nowNs - lastGyroTimestampNs) / 1_000_000_000.0).coerceIn(0.0, 0.1)
+                    rotationAccumulatorRad += (magnitude * deltaSeconds).toFloat()
+                }
+                lastGyroTimestampNs = nowNs
+                val onAxis = abs(event.values[challenge.axis])
                 if (onAxis > challenge.minRate && magnitude < MAX_PLAUSIBLE_RATE) {
                     lastMotionAtMs = SystemClock.elapsedRealtime()
                 }
@@ -947,7 +1206,6 @@ class MissionActivity : ComponentActivity(), SensorEventListener {
     private fun dp(value: Int): Int = (value * resources.displayMetrics.density).toInt()
 
     override fun onDestroy() {
-        motivationScope.cancel()
         handler.removeCallbacksAndMessages(null)
         if (::sensorManager.isInitialized) sensorManager.unregisterListener(this)
         if (::cameraExecutor.isInitialized) cameraExecutor.shutdownNow()
@@ -955,6 +1213,8 @@ class MissionActivity : ComponentActivity(), SensorEventListener {
         imageEmbedder = null
         imageLabeler?.close()
         imageLabeler = null
+        objectDetector?.close()
+        objectDetector = null
         latestBitmap?.takeIf { !it.isRecycled }?.recycle()
         latestBitmap = null
         super.onDestroy()
@@ -977,11 +1237,43 @@ class MissionActivity : ComponentActivity(), SensorEventListener {
                 putExtra(AlarmScheduler.EXTRA_ALARM_ID, alarmId)
                 putExtra(EXTRA_MODE, NativeMissionMode.PRECISE_PLACE.raw)
             }
+
+        /**
+         * Écran de secours « preuve du ciel », ouvert depuis une mission devenue impossible.
+         *
+         * Une mission insoluble est pire qu'une mission absente : sans porte de sortie, la
+         * sonnerie ne s'arrête plus du tout.
+         */
+        fun skyIntent(context: Context, alarmId: String): Intent =
+            alarmIntent(context, alarmId).apply {
+                putExtra(EXTRA_MODE, NativeMissionMode.SKY_FALLBACK.raw)
+            }
         private const val ANALYSIS_INTERVAL_MS = 450L
         private const val MOTION_WINDOW_MS = 2_500L
         private const val MAX_PLAUSIBLE_RATE = 12.0
         private const val UPWARD_THRESHOLD = 7.2f
-        private const val REQUIRED_MATCHES = 3
+        private const val SCORE_TRACE_INTERVAL_MS = 1_500L
+        /**
+         * Frames concordantes exigées pour arrêter le réveil : une seule.
+         *
+         * Le viseur analyse en continu et rend la main dès que l'objet est reconnu : aucun bouton
+         * à toucher, aucune pose à tenir. Toute la rigueur repose donc sur le seuil de
+         * ressemblance — c'est lui, et non un compteur de frames, qu'il faut relever si une vue
+         * quelconque venait à valider par accident.
+         */
+        private const val REQUIRED_MATCHES = 1
+
+        /** ~20° de rotation entre deux captures : chaque vue enrôlée est une vraie autre vue. */
+        private const val MIN_CAPTURE_ROTATION_RAD = 0.35f
+
+        /** Recadrages d'objets retenus par frame au maximum ; le carré central s'y ajoute. */
+        private const val MAX_CROP_CANDIDATES = 3
+
+        /** Part du petit côté couverte par le carré central du viseur. */
+        private const val CENTER_CROP_COVERAGE = 0.9f
+
+        /** Contexte conservé autour d'un objet détecté, en fraction de son grand côté. */
+        private const val DETECTION_PADDING_FRACTION = 0.25f
         private const val SKY_WINDOW = 5
         private const val SKY_REQUIRED = 3
         private const val AUTO_CLOSE_MS = 120_000L

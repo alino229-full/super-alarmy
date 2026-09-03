@@ -12,14 +12,14 @@ import javax.crypto.KeyGenerator
 import javax.crypto.SecretKey
 import javax.crypto.spec.GCMParameterSpec
 
-class MissionReferenceStore(context: Context) {
+class MissionReferenceStore private constructor(context: Context) {
     private val preferences = context.getSharedPreferences(PREFERENCES, Context.MODE_PRIVATE)
     private val key: SecretKey by lazy { loadOrCreateKey() }
 
     @Synchronized
     fun appendEmbedding(alarmId: String, vector: FloatArray, thumbnailJpeg: ByteArray?) {
         val current = getEmbeddings(alarmId).toMutableList()
-        if (current.size >= 5) current.removeAt(0)
+        while (current.size >= MAX_EMBEDDINGS) current.removeAt(0)
         current.add(vector)
         val threshold = calibrateThreshold(current)
         val json = JSONObject().apply {
@@ -30,6 +30,9 @@ class MissionReferenceStore(context: Context) {
             put("embeddings", embeddings)
             put("threshold", threshold)
             put("capturedAt", System.currentTimeMillis())
+            // Les empreintes v1 couvraient la scène entière : elles sont incompatibles avec les
+            // empreintes d'objet recadré et doivent forcer un ré-enrôlement plutôt qu'échouer.
+            put("formatVersion", FORMAT_VERSION)
         }
         val editor = preferences.edit().putString(referenceKey(alarmId), encrypt(json.toString().toByteArray()))
         if (thumbnailJpeg != null && preferences.getString(thumbnailKey(alarmId), null) == null) {
@@ -43,6 +46,7 @@ class MissionReferenceStore(context: Context) {
         val encrypted = preferences.getString(referenceKey(alarmId), null) ?: return emptyList()
         return runCatching {
             val json = JSONObject(String(decrypt(encrypted)))
+            if (json.optInt("formatVersion", 1) < FORMAT_VERSION) return emptyList()
             val array = json.getJSONArray("embeddings")
             List(array.length()) { index ->
                 val values = array.getJSONArray(index)
@@ -52,9 +56,9 @@ class MissionReferenceStore(context: Context) {
     }
 
     fun getThreshold(alarmId: String): Double {
-        val encrypted = preferences.getString(referenceKey(alarmId), null) ?: return DEFAULT_THRESHOLD
+        val encrypted = preferences.getString(referenceKey(alarmId), null) ?: return BASE_THRESHOLD
         return runCatching { JSONObject(String(decrypt(encrypted))).getDouble("threshold") }
-            .getOrDefault(DEFAULT_THRESHOLD)
+            .getOrDefault(BASE_THRESHOLD)
     }
 
     /**
@@ -116,16 +120,19 @@ class MissionReferenceStore(context: Context) {
             .apply()
     }
 
-    private fun calibrateThreshold(embeddings: List<FloatArray>): Double {
-        if (embeddings.size < 2) return DEFAULT_THRESHOLD
-        val similarities = mutableListOf<Double>()
-        for (first in embeddings.indices) {
-            for (second in first + 1 until embeddings.size) {
-                similarities += cosine(embeddings[first], embeddings[second])
-            }
-        }
-        return (similarities.average() - 0.08).coerceIn(0.68, 0.88)
-    }
+    /**
+     * Seuil calibré sur la **pire** similarité entre les vues enrôlées.
+     *
+     * La validation retient le meilleur score parmi plusieurs recadrages ; le point de coupure
+     * doit donc rester sous ce qu'une vue légitime obtient face à ses sœurs — y compris la moins
+     * ressemblante. La moyenne était optimiste : cinq captures prises dans la même seconde y
+     * grimpent ensemble et poussent le seuil vers des sommets qu'un objet déplacé n'atteint plus.
+     * Une marge soustraite au minimum garde l'objet reconnaissable après un déplacement ou sous
+     * une autre lumière, tandis que la borne haute préserve l'exigence anti-contournement.
+     */
+    /** Délégué à [ReferenceThreshold], où la règle est vérifiable par des tests. */
+    private fun calibrateThreshold(embeddings: List<FloatArray>): Double =
+        ReferenceThreshold.forEmbeddings(embeddings)
 
     private fun cosine(a: FloatArray, b: FloatArray): Double = EmbeddingMath.cosine(a, b)
 
@@ -165,11 +172,37 @@ class MissionReferenceStore(context: Context) {
     private fun thumbnailKey(id: String) = "thumbnail:$id"
 
     companion object {
+        @Volatile
+        private var instance: MissionReferenceStore? = null
+
+        /**
+         * Instance unique du processus.
+         *
+         * `@Synchronized` verrouille `this` : avec un magasin reconstruit dans chaque écran, les
+         * verrous ne s'excluaient pas et deux lire-modifier-écrire pouvaient s'entrelacer sur les
+         * empreintes. Une seule instance rend ces méthodes réellement exclusives.
+         */
+        fun get(context: Context): MissionReferenceStore =
+            instance ?: synchronized(this) {
+                instance ?: MissionReferenceStore(context.applicationContext).also { instance = it }
+            }
+
         const val DRAFT_ID = "draft-enrollment"
+
+        /**
+         * Version du format des empreintes.
+         *
+         * v1 : scènes complètes, incompatibles avec les empreintes d'objets recadrés — elles sont
+         * ignorées à la lecture pour forcer un ré-enrôlement plutôt qu'une mission insoluble.
+         */
+        private const val FORMAT_VERSION = 2
         private const val PREFERENCES = "super_alarmy_mission_references"
         private const val KEY_ALIAS = "super_alarmy_reference_key_v1"
         private const val TRANSFORMATION = "AES/GCM/NoPadding"
         private const val IV_SIZE = 12
-        private const val DEFAULT_THRESHOLD = 0.78
+
+        /** Seuil par défaut avant qu'une seconde vue ne permette la calibration. */
+        private const val MAX_EMBEDDINGS = 14
+        private val BASE_THRESHOLD = ReferenceThreshold.BASE
     }
 }

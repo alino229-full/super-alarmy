@@ -82,6 +82,44 @@ object ReferencePreviewPolicy {
     ): Boolean = mode == NativeMissionMode.PRECISE_PLACE && hasReference && hasThumbnail
 }
 
+/**
+ * Reconnaissance du repère au réveil, sans défi gyroscopique.
+ *
+ * Les angles multiples enrôlés au coucher jouent le rôle que jouait le mouvement : fixer l'objet
+ * suffit pour que le meilleur score parmi les vues franchisse le seuil. L'exigence ne disparaît
+ * pas, elle change de forme — c'est la convergence de frames consécutives qui la porte.
+ */
+object PlaceMatchPolicy {
+
+    /** Écart maximal au seuil en dessous duquel l'aperçu annonce l'objet plutôt qu'un ordre vague. */
+    const val NEAR_MISS_DELTA = 0.05
+
+    /** Une frame qui rate remet la preuve à zéro : rien ne s'accumule pendant les faux plans. */
+    fun nextConsecutive(previous: Int, bestScore: Double, threshold: Double): Int =
+        if (bestScore >= threshold) previous + 1 else 0
+
+    /**
+     * Le seul message utile au réveil : où en est la reconnaissance.
+     *
+     * Tant que la série n'a pas démarré, deux niveaux : l'objet est aperçu juste sous le seuil
+     * (il faut tenir la position), ou il est encore introuvable (il faut le montrer).
+     *
+     * Quand une seule frame suffit, aucun compteur n'est annoncé : il n'existe pas d'état
+     * intermédiaire à afficher entre « montrez l'objet » et la mission accomplie.
+     */
+    fun prompt(
+        referenceLabel: String,
+        consecutive: Int,
+        lastScore: Double,
+        threshold: Double,
+        required: Int,
+    ): String = when {
+        consecutive > 0 && required > 1 -> "$consecutive / $required"
+        lastScore >= threshold - NEAR_MISS_DELTA -> "Repère aperçu · ne bougez plus"
+        else -> "Montrez $referenceLabel"
+    }
+}
+
 object MissionRouter {
     fun intent(context: Context, alarmId: String): Intent {
         val mission = AlarmSession.currentMission(context)

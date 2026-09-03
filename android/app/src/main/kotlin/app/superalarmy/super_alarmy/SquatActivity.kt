@@ -55,6 +55,7 @@ class SquatActivity : ComponentActivity() {
     private lateinit var counterText: TextView
     private lateinit var guidanceText: TextView
     private lateinit var dotsRow: LinearLayout
+    private lateinit var skyButton: Button
     private lateinit var cameraExecutor: ExecutorService
     private lateinit var alarmId: String
 
@@ -77,7 +78,24 @@ class SquatActivity : ComponentActivity() {
                 finish()
                 return
             }
+            refreshSkyButton()
             handler.postDelayed(this, 1_000L)
+        }
+    }
+
+    /**
+     * Ouvre le secours du ciel lorsque le délai réglé est écoulé.
+     *
+     * Les squats peuvent devenir impossibles — blessure, jambes couvertes, pièce trop sombre pour
+     * la caméra, modèle de posture absent. Sans cette porte, la sonnerie ne s'arrête plus jamais
+     * et il ne reste que la sortie d'urgence, qui inscrit un échec.
+     */
+    private fun refreshSkyButton() {
+        if (!::skyButton.isInitialized) return
+        skyButton.visibility = if (AlarmSession.isSkyFallbackAvailable()) {
+            View.VISIBLE
+        } else {
+            View.GONE
         }
     }
 
@@ -268,6 +286,21 @@ class SquatActivity : ComponentActivity() {
                 LinearLayout.LayoutParams(-1, dp(50)).apply { topMargin = dp(8) },
             )
         }
+        skyButton = Button(this).apply {
+            text = "Preuve du ciel"
+            setTextColor(NIGHT)
+            setBackgroundColor(AMBER)
+            visibility = View.GONE
+            setOnClickListener {
+                startActivity(MissionActivity.skyIntent(this@SquatActivity, alarmId))
+                finish()
+            }
+        }
+        bottomPanel.addView(
+            skyButton,
+            LinearLayout.LayoutParams(-1, dp(50)).apply { topMargin = dp(8) },
+        )
+        refreshSkyButton()
         bottomPanel.addView(
             Button(this).apply {
                 text = "Urgence"
