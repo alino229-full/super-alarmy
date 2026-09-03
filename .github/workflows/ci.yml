@@ -1,0 +1,52 @@
+# Vérification automatique de chaque poussée et de chaque proposition de fusion.
+#
+# Les trois commandes sont celles utilisées à la main pendant le développement : rien de
+# spécifique à l'intégration continue, donc rien qui puisse passer au vert ici et au rouge sur
+# la machine de quelqu'un.
+name: Vérification
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  flutter:
+    name: Analyse et tests Dart
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: subosito/flutter-action@v2
+        with:
+          flutter-version: 3.44.6
+          channel: stable
+          cache: true
+      - run: flutter pub get
+      - name: Format
+        # Le code généré par Pigeon et Drift n'est pas mis en forme par `dart format` : le
+        # contrôle porte sur ce qui est écrit à la main.
+        run: dart format --output=none --set-exit-if-changed $(git ls-files '*.dart' | grep -v '\.g\.dart$')
+      - run: flutter analyze
+      - run: flutter test
+
+  android:
+    name: Tests Kotlin
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+      - uses: subosito/flutter-action@v2
+        with:
+          flutter-version: 3.44.6
+          channel: stable
+          cache: true
+      # Les greffons Flutter sont résolus par Gradle : sans cette étape, la configuration du
+      # projet Android échoue avant même de compiler.
+      - run: flutter pub get
+      - name: Tests unitaires Android
+        working-directory: android
+        run: ./gradlew --no-daemon :app:testDebugUnitTest

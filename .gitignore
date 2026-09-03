@@ -51,3 +51,6 @@ app.*.map.json
 qa-*.png
 qa-*.txt
 qa-*.xml
+
+# Espace de travail d'un outil local, sans rapport avec le projet.
+.mimosa/
