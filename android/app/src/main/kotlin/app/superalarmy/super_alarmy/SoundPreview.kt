@@ -3,8 +3,6 @@ package app.superalarmy.super_alarmy
 import android.content.Context
 import android.media.AudioAttributes
 import android.media.MediaPlayer
-import android.media.RingtoneManager
-import android.net.Uri
 import android.os.Handler
 import android.os.Looper
 import android.util.Log
@@ -23,26 +21,24 @@ object SoundPreview {
 
     fun start(context: Context, plan: AlarmSoundPlan) {
         stop()
-        val uri: Uri = plan.soundUri.takeIf { it.isNotBlank() }
-            ?.let { runCatching { Uri.parse(it) }.getOrNull() }
-            ?: RingtoneManager.getDefaultUri(RingtoneManager.TYPE_ALARM)
-            ?: return
         val volume = plan.volumeFraction.toFloat()
-        player = runCatching {
-            MediaPlayer().apply {
-                setAudioAttributes(
-                    AudioAttributes.Builder()
-                        .setUsage(AudioAttributes.USAGE_ALARM)
-                        .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
-                        .build(),
-                )
-                setDataSource(context.applicationContext, uri)
-                isLooping = true
-                setVolume(volume, volume)
-                prepare()
-                start()
-            }
-        }.onFailure { error -> Log.w(TAG, "Extrait indisponible", error) }.getOrNull()
+        player = BundledAlarmSound.candidates(context, plan.soundUri).firstNotNullOfOrNull { uri ->
+            runCatching {
+                MediaPlayer().apply {
+                    setAudioAttributes(
+                        AudioAttributes.Builder()
+                            .setUsage(AudioAttributes.USAGE_ALARM)
+                            .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
+                            .build(),
+                    )
+                    setDataSource(context.applicationContext, uri)
+                    isLooping = true
+                    setVolume(volume, volume)
+                    prepare()
+                    start()
+                }
+            }.onFailure { error -> Log.w(TAG, "Extrait indisponible pour $uri", error) }.getOrNull()
+        }
         handler.postDelayed(::stop, PREVIEW_MS)
     }
 

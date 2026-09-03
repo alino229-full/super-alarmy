@@ -7,7 +7,7 @@ import 'dart:convert';
 class AlarmSoundPlan {
   const AlarmSoundPlan({
     this.soundUri = '',
-    this.soundLabel = 'Sonnerie d’alarme du téléphone',
+    this.soundLabel = 'Wake Up You Lazy',
     this.volumePercent = 100,
     this.vibrate = true,
     this.gentleWakeSeconds = 30,
@@ -18,7 +18,7 @@ class AlarmSoundPlan {
     this.snoozeMaxRepeats = 3,
   });
 
-  /// URI système de la sonnerie. Vide : sonnerie d'alarme par défaut du téléphone.
+  /// URI du fichier choisi. Vide : sonnerie intégrée à l'application.
   final String soundUri;
   final String soundLabel;
   final int volumePercent;
@@ -102,12 +102,14 @@ class AlarmSoundPlan {
     try {
       final Object? decoded = jsonDecode(raw);
       if (decoded is! Map<String, dynamic>) return defaults;
+      final String soundUri = decoded['soundUri'] as String? ?? '';
       return AlarmSoundPlan(
-        soundUri: decoded['soundUri'] as String? ?? '',
-        soundLabel:
-            (decoded['soundLabel'] as String?)?.trim().isNotEmpty == true
+        soundUri: soundUri,
+        soundLabel: soundUri.isEmpty
+            ? defaults.soundLabel
+            : (decoded['soundLabel'] as String?)?.trim().isNotEmpty == true
             ? decoded['soundLabel'] as String
-            : defaults.soundLabel,
+            : 'Fichier audio choisi',
         volumePercent: ((decoded['volumePercent'] as num?)?.toInt() ?? 100)
             .clamp(10, 100),
         vibrate: decoded['vibrate'] as bool? ?? true,

@@ -82,6 +82,15 @@ class _AlarmSoundStepState extends ConsumerState<AlarmSoundStep> {
     }
   }
 
+  void _restoreBundledSound() {
+    _update(
+      _plan.copyWith(
+        soundUri: '',
+        soundLabel: AlarmSoundPlan.defaults.soundLabel,
+      ),
+    );
+  }
+
   Future<void> _pickGentle() async {
     final int? chosen = await _showOptions<int>(
       title: 'Réveil en douceur',
@@ -288,6 +297,15 @@ class _AlarmSoundStepState extends ConsumerState<AlarmSoundStep> {
                       ),
                     ],
                   ),
+                  if (_plan.soundUri.isNotEmpty)
+                    Align(
+                      alignment: Alignment.centerLeft,
+                      child: TextButton.icon(
+                        onPressed: _restoreBundledSound,
+                        icon: const Icon(Icons.restart_alt_rounded),
+                        label: const Text('Revenir au son Super Alarmy'),
+                      ),
+                    ),
                   const SizedBox(height: 8),
                   Row(
                     children: <Widget>[
