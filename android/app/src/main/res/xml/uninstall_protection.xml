@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  Politiques demandées à l'administration de l'appareil.
+
+  Aucune n'est réclamée : Super Alarmy ne veut ni effacer l'appareil, ni
+  imposer un mot de passe, ni verrouiller l'écran. Le seul effet recherché est
+  celui qu'Android attache au statut d'administrateur lui-même — la
+  désinstallation est refusée tant qu'il est actif. Demander des pouvoirs
+  inutiles alourdirait l'écran d'activation sans rien apporter.
+-->
+<device-admin xmlns:android="http://schemas.android.com/apk/res/android">
+    <uses-policies />
+</device-admin>

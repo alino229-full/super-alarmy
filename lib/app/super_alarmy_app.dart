@@ -63,6 +63,7 @@ class SuperAlarmyApp extends ConsumerWidget {
   @override
   Widget build(BuildContext context, WidgetRef ref) {
     ref.watch(alarmEventListenerProvider);
+    ref.watch(userPreferencesProvider);
 
     // La couche native demande explicitement une destination : sortie d'urgence depuis l'ecran
     // de reveil, ou ecran de repli quand la camera n'a pas pu s'ouvrir.

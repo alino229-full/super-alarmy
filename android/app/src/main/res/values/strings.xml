@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- Vus dans « Applications d\'administration de l\'appareil » des Paramètres. -->
+    <string name="uninstall_protection_label">Super Alarmy — protection contre la désinstallation</string>
+    <string name="uninstall_protection_description">Empêche la désinstallation de Super Alarmy. Aucune autre permission n\'est demandée : ni verrouillage de l\'écran, ni mot de passe, ni accès aux données. Retirable depuis Super Alarmy, sauf pendant une sonnerie ou un report.</string>
+</resources>

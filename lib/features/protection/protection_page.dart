@@ -67,6 +67,28 @@ class _ProtectionPageState extends ConsumerState<ProtectionPage>
     }
   }
 
+  /// Retire la protection contre la désinstallation.
+  ///
+  /// Le refus vient du natif, pas d'ici : lui seul sait si une sonnerie court
+  /// ou si un report attend. L'écran se contente de le dire.
+  Future<void> _releaseUninstallProtection() async {
+    try {
+      final bool released = await ref
+          .read(nativeAlarmRepositoryProvider)
+          .releaseUninstallProtection();
+      if (!mounted) return;
+      if (!released) {
+        setState(() => _error = 'Un réveil est en cours.');
+        return;
+      }
+      setState(() => _error = null);
+      await _refresh();
+    } catch (error) {
+      if (!mounted) return;
+      setState(() => _error = 'Retrait impossible : $error');
+    }
+  }
+
   @override
   Widget build(BuildContext context) {
     final NativeProtectionStatus? status = ref.watch(protectionStatusProvider);
@@ -227,6 +249,23 @@ class _ProtectionPageState extends ConsumerState<ProtectionPage>
                 (_ProtectionItem item) =>
                     _ProtectionTile(item: item, onOpen: () => _open(item.key)),
               ),
+            if (status != null) ...<Widget>[
+              const SizedBox(height: 8),
+              const Divider(color: AppColors.divider),
+              const SizedBox(height: 8),
+              Text(
+                'FACULTATIF',
+                style: Theme.of(context).textTheme.labelMedium?.copyWith(
+                  color: AppColors.steel,
+                  letterSpacing: 0.9,
+                ),
+              ),
+              _UninstallProtectionTile(
+                protected: status.uninstallProtected,
+                onActivate: () => _open('uninstall'),
+                onRelease: _releaseUninstallProtection,
+              ),
+            ],
             const SizedBox(height: 16),
             Text(
               'Limites Android : un force-stop, la désinstallation ou l’extinction du téléphone empêchent toute application de sonner.',
@@ -237,6 +276,45 @@ class _ProtectionPageState extends ConsumerState<ProtectionPage>
       ),
     );
   }
+}
+
+/// Protection facultative, présentée à part.
+///
+/// Elle ne compte pas parmi les protections requises : l'activer relève du
+/// choix, pas de la mise en conformité. Un centre qui afficherait « 8/9 »
+/// pour une option non prise ferait passer une décision pour un défaut.
+class _UninstallProtectionTile extends StatelessWidget {
+  const _UninstallProtectionTile({
+    required this.protected,
+    required this.onActivate,
+    required this.onRelease,
+  });
+
+  final bool protected;
+  final VoidCallback onActivate;
+  final VoidCallback onRelease;
+
+  @override
+  Widget build(BuildContext context) => ListTile(
+    minTileHeight: 66,
+    contentPadding: const EdgeInsets.symmetric(horizontal: 4),
+    leading: Icon(
+      protected ? Icons.lock_rounded : Icons.lock_open_rounded,
+      color: protected ? const Color(0xFF55D79D) : AppColors.steel,
+    ),
+    title: const Text('Protection contre la désinstallation'),
+    subtitle: Text(
+      protected
+          ? 'Active — Android refuse de désinstaller Super Alarmy. '
+                'Retirable, sauf pendant une sonnerie ou un report.'
+          : 'Inactive — Super Alarmy peut être désinstallé, y compris '
+                'pendant une sonnerie.',
+    ),
+    trailing: TextButton(
+      onPressed: protected ? onRelease : onActivate,
+      child: Text(protected ? 'Retirer' : 'Activer'),
+    ),
+  );
 }
 
 class _ProtectionTile extends StatelessWidget {
