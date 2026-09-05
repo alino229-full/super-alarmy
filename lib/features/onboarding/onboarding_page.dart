@@ -19,10 +19,44 @@ class LaunchGate extends ConsumerStatefulWidget {
 }
 
 class _LaunchGateState extends ConsumerState<LaunchGate> {
+  GoRouter? _router;
+
+  /// Vrai dès que la personne a navigué elle-même pendant la résolution.
+  ///
+  /// L'accueil est interactif avant que [_resolve] ait ses réponses : sans ce drapeau, une
+  /// redirection tardive (« /home » ou « /onboarding ») téléportait en arrière quelqu'un qui
+  /// avait déjà tapé « créer un réveil ». Une sonnerie, elle, reste prioritaire — le bloc
+  /// sonnerie de [_resolve] impose sa destination sciemment.
+  bool _userNavigated = false;
+
   @override
   void initState() {
     super.initState();
     _resolve();
+  }
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    if (_router == null) {
+      _router = GoRouter.of(context);
+      _router!.routerDelegate.addListener(_onRouteChanged);
+    }
+  }
+
+  void _onRouteChanged() {
+    if (!mounted) return;
+    final Object? last =
+        _router!.routerDelegate.currentConfiguration.lastOrNull;
+    if (last is RouteMatch && last.matchedLocation != '/') {
+      _userNavigated = true;
+    }
+  }
+
+  @override
+  void dispose() {
+    _router?.routerDelegate.removeListener(_onRouteChanged);
+    super.dispose();
   }
 
   /// Détermine la première destination.
@@ -82,6 +116,7 @@ class _LaunchGateState extends ConsumerState<LaunchGate> {
 
     final bool onboarded = await onboardedFuture;
     if (!mounted) return;
+    if (_userNavigated) return;
     context.go(onboarded ? '/home' : '/onboarding');
   }
 

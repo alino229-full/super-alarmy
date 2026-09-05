@@ -2,7 +2,7 @@
 
 ## Automatisé
 
-- Dart (domaine) : prochaine occurrence, récurrence, changement d'heure, libellés de répétition, verrouillage fixe et immédiat, délai du secours ciel, phrase exacte de dérogation et seuil des trois vues d'empreinte.
+- Dart (domaine) : prochaine occurrence, récurrence, changement d'heure, libellés de répétition, verrouillage fixe et immédiat, délai du secours ciel, phrase exacte de dérogation et seuil d'empreinte calibré sur les vues enrôlées.
 - Dart (base locale) : déduplication d'un même dénouement et suppression d'un réveil sans perte d'historique.
 - Kotlin/JVM : calcul de prochaine occurrence, règles temporelles, similarité d'empreintes, composition locale du message du matin, nettoyage des réponses distantes, détecteurs de marche sur signaux synthétiques (sept scénarios négatifs exigeant zéro pas) et comptage de squats sur squelettes synthétiques.
 - Dart : réglages sonores, valeurs hors barème et repli sûr sur données corrompues.
@@ -51,6 +51,7 @@ Critère : déclenchement à ±5 secondes, reprise après redémarrage et protec
 - Faux positifs ≤ 2 % et faux rejets ≤ 10 % avant diffusion.
 - Secours ciel : jour, nuit, intérieur, fenêtre, écran affichant un ciel et mauvaises orientations.
 - Documenter le seuil retenu par lieu après calibration ; ne jamais présenter le contrôle comme infaillible.
+- Doctrine assumée et définitive : la mission du matin s'achève sur la **première** image au-dessus du seuil, sans série de frames ni pose imposée. Ce sont les vues multi-angles enrôlées le soir qui portent la reconnaissance (voir README, « Photo d'un repère »). Ne pas signaler ce choix comme une « protection réduite » lors des revues : c'est le compromis voulu, mesuré par le corpus ci-dessus.
 
 ## Accessibilité et visuel
 

@@ -7,6 +7,7 @@ import android.content.Intent
 import android.os.Build
 import android.util.Log
 import app.superalarmy.super_alarmy.bridge.NativeAlarmRecord
+import java.time.ZoneId
 
 class AlarmScheduler(private val context: Context) {
     private val alarmManager = context.getSystemService(AlarmManager::class.java)
@@ -39,16 +40,18 @@ class AlarmScheduler(private val context: Context) {
      *
      * Appelée au démarrage du téléphone : un enregistrement fautif ne doit pas emporter les
      * réveils suivants avec lui. Mieux vaut sonner quatre fois sur cinq que zéro.
+     *
+     * [rebaseOnClockChange] porte la sémantique « heure choisie » : après un changement de
+     * fuseau ou d'heure système, un réveil récurrent doit redevenir 7 h **locales**, pas
+     * sonner à l'instant calculé dans l'ancienne zone — les alarmes du système ont de toute
+     * façon été effacées par l'événement. Le report en attente est lui aussi réarmé : un
+     * redémarrage au milieu d'un report ne doit pas éteindre le rappel pour de bon.
      */
-    fun rescheduleAll() {
+    fun rescheduleAll(rebaseOnClockChange: Boolean = false) {
         val now = System.currentTimeMillis()
         store.all().forEach { record ->
             runCatching {
-                val next = if (record.triggerAtEpochMs > now) {
-                    record.triggerAtEpochMs
-                } else {
-                    NextOccurrenceCalculator.compute(record, now)
-                }
+                val next = nextTrigger(record, now, rebaseOnClockChange)
                 if (next != null) {
                     val updated = record.copy(triggerAtEpochMs = next)
                     store.upsert(updated)
@@ -58,6 +61,24 @@ class AlarmScheduler(private val context: Context) {
                 Log.e(TAG, "Réveil ${record.id} non reprogrammé", error)
             }
         }
+        restorePendingSnooze(now)
+    }
+
+    /**
+     * Réarme le report en attente.
+     *
+     * Son PendingIntent ne survit pas au redémarrage ; [AlarmCycle], lui, survit — c'est de lui
+     * qu'on relève l'échéance, le réveil porteur et l'heure prévue d'origine.
+     */
+    private fun restorePendingSnooze(now: Long) {
+        val atMs = AlarmCycle.pendingSnoozeUntilMs(context)
+        val alarmId = AlarmCycle.pendingSnoozeAlarmId(context) ?: return
+        if (atMs <= now) return
+        if (store.get(alarmId) == null) {
+            AlarmCycle.clearSnooze(context, alarmId)
+            return
+        }
+        scheduleSnooze(alarmId, atMs, AlarmCycle.snoozeOriginalScheduledAtMs(context))
     }
 
     /**
@@ -78,11 +99,11 @@ class AlarmScheduler(private val context: Context) {
      *
      * Le report utilise son propre code de requête : le réveil récurrent programmé pour demain
      * ne doit pas être écrasé par un rappel de cinq minutes.
+     *
+     * Renvoie `false` sans rien mémoriser si Android refuse la programmation : l'appelant doit
+     * alors garder la sonnerie allumée — un report perdu n'a pas le droit d'être silencieux.
      */
-    fun scheduleSnooze(id: String, atMs: Long, originalScheduledAtMs: Long = 0L) {
-        // Le cycle de réveil continue pendant le silence du report : c'est ce
-        // que retient AlarmCycle, et ce qui empêche la désinstallation.
-        AlarmCycle.registerSnooze(context, id, atMs, originalScheduledAtMs)
+    fun scheduleSnooze(id: String, atMs: Long, originalScheduledAtMs: Long = 0L): Boolean {
         val requestCode = requestCodeFor(context, "$id#snooze")
         val fireIntent = Intent(context, AlarmReceiver::class.java).apply {
             action = ACTION_FIRE
@@ -105,9 +126,16 @@ class AlarmScheduler(private val context: Context) {
             MissionRouter.intent(context, id),
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
         )
-        runCatching {
+        val scheduled = runCatching {
             alarmManager.setAlarmClock(AlarmManager.AlarmClockInfo(atMs, showIntent), operation)
-        }
+        }.isSuccess
+        if (!scheduled) return false
+        // Le cycle de réveil continue pendant le silence du report : c'est ce
+        // que retient AlarmCycle, et ce qui empêche la désinstallation. Mémorisé une fois la
+        // programmation confirmée : un cycle engagé sans alarme derrière retiendrait la
+        // protection sans jamais sonner.
+        AlarmCycle.registerSnooze(context, id, atMs, originalScheduledAtMs)
+        return true
     }
 
     fun cancelSnooze(id: String) {
@@ -168,6 +196,29 @@ class AlarmScheduler(private val context: Context) {
 
     companion object {
         private const val TAG = "SuperAlarmyScheduler"
+
+        /**
+         * Prochain déclenchement d'un enregistrement, règle de rebase explicite.
+         *
+         * Sans rebase, un déclenchement encore futur est conservé tel quel. Avec rebase, un
+         * récurrent est recalculé sur l'heure locale choisie ; un ponctuel garde son instant,
+         * car sa date a été choisie tout autant que son heure. C'est la règle pure que portent
+         * les tests — [rescheduleAll] ne fait que l'appliquer.
+         */
+        fun nextTrigger(
+            record: NativeAlarmRecord,
+            nowMs: Long,
+            rebaseRecurring: Boolean,
+            zone: ZoneId = ZoneId.systemDefault(),
+        ): Long? {
+            val keepInstant = record.triggerAtEpochMs > nowMs &&
+                !(rebaseRecurring && record.weekdays.isNotEmpty())
+            return if (keepInstant) {
+                record.triggerAtEpochMs
+            } else {
+                NextOccurrenceCalculator.compute(record, nowMs, zone)
+            }
+        }
 
         const val ACTION_FIRE = "app.superalarmy.action.FIRE"
         const val EXTRA_ALARM_ID = "alarm_id"

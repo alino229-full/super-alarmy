@@ -946,6 +946,27 @@ class AlarmNativeApi {
     return (pigeonVar_replyValue! as List<Object?>).cast<NativeAlarmRun>();
   }
 
+  /// Acquitte les dénouements transférés : la file locale n'est purgée qu'après leur
+  /// enregistrement en base Flutter, faute de quoi une interruption du transfert les
+  /// perdait à jamais.
+  Future<void> confirmPendingRuns() async {
+    final pigeonVar_channelName = 'dev.flutter.pigeon.super_alarmy.AlarmNativeApi.confirmPendingRuns$pigeonVar_messageChannelSuffix';
+    final pigeonVar_channel = BasicMessageChannel<Object?>(
+      pigeonVar_channelName,
+      pigeonChannelCodec,
+      binaryMessenger: pigeonVar_binaryMessenger,
+    );
+    final Future<Object?> pigeonVar_sendFuture = pigeonVar_channel.send(null);
+    final pigeonVar_replyList = await pigeonVar_sendFuture as List<Object?>?;
+
+    _extractReplyValueOrThrow(
+        pigeonVar_replyList,
+        pigeonVar_channelName,
+        isNullValid: true,
+    )
+    ;
+  }
+
   Future<String?> consumeLaunchRoute() async {
     final pigeonVar_channelName = 'dev.flutter.pigeon.super_alarmy.AlarmNativeApi.consumeLaunchRoute$pigeonVar_messageChannelSuffix';
     final pigeonVar_channel = BasicMessageChannel<Object?>(

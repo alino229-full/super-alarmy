@@ -729,6 +729,12 @@ interface AlarmNativeApi {
   fun clearEnrollment()
   fun getRingingStatus(): NativeRingingStatus
   fun consumePendingRuns(): List<NativeAlarmRun>
+  /**
+   * Acquitte les dénouements transférés : la file locale n'est purgée qu'après leur
+   * enregistrement en base Flutter, faute de quoi une interruption du transfert les
+   * perdait à jamais.
+   */
+  fun confirmPendingRuns()
   fun consumeLaunchRoute(): String?
   /** Ouvre le sélecteur de sonnerie d'Android. `null` si la personne annule. */
   suspend fun pickAlarmSound(currentUri: String): NativeSoundChoice?
@@ -987,6 +993,22 @@ interface AlarmNativeApi {
           channel.setMessageHandler { _, reply ->
             val wrapped: List<Any?> = try {
               listOf(api.consumePendingRuns())
+            } catch (exception: Throwable) {
+              AlarmApiPigeonUtils.wrapError(exception)
+            }
+            reply.reply(wrapped)
+          }
+        } else {
+          channel.setMessageHandler(null)
+        }
+      }
+      run {
+        val channel = BasicMessageChannel<Any?>(binaryMessenger, "dev.flutter.pigeon.super_alarmy.AlarmNativeApi.confirmPendingRuns$separatedMessageChannelSuffix", codec)
+        if (api != null) {
+          channel.setMessageHandler { _, reply ->
+            val wrapped: List<Any?> = try {
+              api.confirmPendingRuns()
+              listOf(null)
             } catch (exception: Throwable) {
               AlarmApiPigeonUtils.wrapError(exception)
             }

@@ -37,6 +37,9 @@ class AlarmNativeRepository {
   Future<List<NativeAlarmRun>> consumePendingRuns() =>
       _api.consumePendingRuns();
 
+  /// Acquitte le transfert : la file native n'est purgée qu'après l'enregistrement en base.
+  Future<void> confirmPendingRuns() => _api.confirmPendingRuns();
+
   /// Écran demandé par la couche native lors du lancement (sortie d'urgence, repli).
   Future<String?> consumeLaunchRoute() => _api.consumeLaunchRoute();
 

@@ -54,3 +54,6 @@ qa-*.xml
 
 # Espace de travail d'un outil local, sans rapport avec le projet.
 .mimosa/
+
+# Sessions du compilateur Kotlin (artefacts locaux)
+android/.kotlin/

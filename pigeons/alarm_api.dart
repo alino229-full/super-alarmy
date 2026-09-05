@@ -183,6 +183,11 @@ abstract class AlarmNativeApi {
   void clearEnrollment();
   NativeRingingStatus getRingingStatus();
   List<NativeAlarmRun> consumePendingRuns();
+
+  /// Acquitte les dénouements transférés : la file locale n'est purgée qu'après leur
+  /// enregistrement en base Flutter, faute de quoi une interruption du transfert les
+  /// perdait à jamais.
+  void confirmPendingRuns();
   String? consumeLaunchRoute();
 
   /// Ouvre le sélecteur de sonnerie d'Android. `null` si la personne annule.

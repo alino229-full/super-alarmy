@@ -172,6 +172,8 @@ class AlarmNativeApiImpl(private val activity: MainActivity) : AlarmNativeApi {
     override fun consumePendingRuns(): List<NativeAlarmRun> =
         AlarmRunStore.get(activity).consume()
 
+    override fun confirmPendingRuns() = AlarmRunStore.get(activity).confirm()
+
     override fun consumeLaunchRoute(): String? = activity.consumeLaunchRoute()
 
     override suspend fun pickAlarmSound(currentUri: String): NativeSoundChoice? =

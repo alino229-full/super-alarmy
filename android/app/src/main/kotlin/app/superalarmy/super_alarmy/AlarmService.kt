@@ -21,6 +21,7 @@ import android.os.Vibrator
 import android.os.VibratorManager
 import android.speech.tts.TextToSpeech
 import android.util.Log
+import android.widget.Toast
 import app.superalarmy.super_alarmy.bridge.NativeAlarmEvent
 import app.superalarmy.super_alarmy.bridge.NativeAlarmRun
 import app.superalarmy.super_alarmy.bridge.NativeAlarmState
@@ -83,7 +84,13 @@ class AlarmService : Service() {
             launchAlarmUi(alarmId)
             return
         }
-        if (currentAlarmId != null) releaseRingingResources()
+        val previousAlarmId = currentAlarmId
+        if (previousAlarmId != null) {
+            // Une seconde sonnerie ne peut pas effacer la première sans laisser de trace : son
+            // dénouement part d'abord à l'historique, la nouvelle prend ensuite la place.
+            recordInterruption(previousAlarmId)
+            releaseRingingResources()
+        }
 
         val record = AlarmStore(this).get(alarmId)
         currentAlarmId = alarmId
@@ -139,9 +146,22 @@ class AlarmService : Service() {
         val plan = soundPlan
         if (!plan.snoozeEnabled) return
         if (AlarmSession.snoozeCount(this, id) >= plan.snoozeMaxRepeats) return
-        AlarmSession.registerSnooze(this, id)
         val at = System.currentTimeMillis() + plan.snoozeMinutes * 60_000L
-        AlarmScheduler(this).scheduleSnooze(id, at, scheduledAtMs)
+        // La programmation d'abord, la capitulation ensuite : si Android refuse le rappel,
+        // la sonnerie doit continuer — couper le son sans report derrière laisserait un réveil
+        // muet jusqu'au bout, pire que pas de report du tout.
+        if (!AlarmScheduler(this).scheduleSnooze(id, at, scheduledAtMs)) {
+            Log.e(TAG, "Report refusé par le système : la sonnerie continue")
+            runCatching {
+                Toast.makeText(
+                    applicationContext,
+                    "Report impossible : la sonnerie continue",
+                    Toast.LENGTH_LONG,
+                ).show()
+            }
+            return
+        }
+        AlarmSession.registerSnooze(this, id)
         // Sans cette annonce, l'interface gardait le réveil en « sonnerie » alors qu'il s'était
         // tu : un état visible à l'écran mais faux, et aucun moyen de savoir quand ça revient.
         // `scheduledAtEpochMs` porte l'heure du rappel, `startedAtEpochMs` celle du départ.
@@ -161,6 +181,53 @@ class AlarmService : Service() {
         AlarmSession.end(this)
         stopForeground(STOP_FOREGROUND_REMOVE)
         stopSelf()
+    }
+
+    /**
+     * Dénouement de la sonnerie remplacée par une autre.
+     *
+     * Sans cette écriture, un chevauchement faisait disparaître le premier réveil : ni la file
+     * d'historique native, ni l'événement terminal vers Flutter, ni la purge du ponctuel
+     * consommé n'intervenaient — la première alarme n'avait jamais existé.
+     */
+    private fun recordInterruption(interruptedId: String) {
+        val now = System.currentTimeMillis()
+        val duration = if (startedAtMs > 0L) ((now - startedAtMs) / 1000L).coerceAtLeast(0L) else 0L
+        val attempts = AlarmSession.attempts.coerceAtLeast(1).toLong()
+        val scheduled = if (scheduledAtMs > 0L) scheduledAtMs else now
+        val started = if (startedAtMs > 0L) startedAtMs else now
+        val message = "Interrompue par le déclenchement d'une autre sonnerie"
+        runCatching {
+            AlarmRunStore.get(this).append(
+                NativeAlarmRun(
+                    alarmId = interruptedId,
+                    scheduledAtEpochMs = scheduled,
+                    startedAtEpochMs = started,
+                    durationSeconds = duration,
+                    result = "failed",
+                    attempts = attempts,
+                    message = message,
+                ),
+            )
+        }
+        // L'événement referme l'état côté interface pendant qu'elle tourne ; le versement
+        // natif ci-dessus couvre le cas inverse, interface éteinte. `addRunIfAbsent` dédouanne,
+        // les deux chemins n'écrivent qu'une ligne.
+        AlarmEventBridge.send(
+            NativeAlarmEvent(
+                alarmId = interruptedId,
+                state = NativeAlarmState.FAILED,
+                occurredAtEpochMs = now,
+                scheduledAtEpochMs = scheduled,
+                startedAtEpochMs = started,
+                durationSeconds = duration,
+                attempts = attempts,
+                message = message,
+            ),
+        )
+        // Le réveil remplacé n'a plus de mission ni de session : un ponctuel déjà joué ne doit
+        // pas rester enregistré sans jamais être purgé par un arrêt qui n'arrivera pas.
+        runCatching { AlarmScheduler(this).forgetIfConsumed(interruptedId) }
     }
 
     /**

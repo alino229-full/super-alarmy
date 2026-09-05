@@ -40,6 +40,10 @@ object AlarmCycle {
     fun pendingSnoozeUntilMs(context: Context): Long =
         preferences(context).getLong(KEY_SNOOZE_UNTIL, 0L)
 
+    /** Réveil porteur du report en attente, `null` s'il n'y en a pas. */
+    fun pendingSnoozeAlarmId(context: Context): String? =
+        preferences(context).getString(KEY_SNOOZE_ALARM, null)
+
     /**
      * Mémorise un report programmé. Appelé au moment où l'alarme se tait.
      *

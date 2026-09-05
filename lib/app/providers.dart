@@ -348,24 +348,32 @@ class AlarmRepository {
   ///
   /// Le reveil, la mission et l'arret sont entierement natifs : sans ce transfert, tout reveil
   /// accompli application fermee disparaissait de l'historique.
+  ///
+  /// L'acquittement arrive en dernier : la file native n'est purgée qu'après l'insertion. Une
+  /// interruption en cours de route représentera donc les mêmes dénouements au prochain
+  /// transfert, et `addRunIfAbsent` rend ce second versement muet.
   Future<int> drainPendingRuns() async {
     final List<NativeAlarmRun> pending = await _native.consumePendingRuns();
+    if (pending.isEmpty) return 0;
     int inserted = 0;
-    for (final NativeAlarmRun run in pending) {
-      await _database.updateAlarmState(run.alarmId, run.result);
-      final bool added = await _database.addRunIfAbsent(
-        AlarmRunsCompanion.insert(
-          alarmId: run.alarmId,
-          scheduledAtMs: run.scheduledAtEpochMs,
-          startedAtMs: run.startedAtEpochMs,
-          durationSeconds: run.durationSeconds,
-          result: run.result,
-          attempts: Value<int>(run.attempts < 1 ? 1 : run.attempts),
-          overrideReason: Value<String?>(run.message),
-        ),
-      );
-      if (added) inserted++;
-    }
+    await _database.transaction(() async {
+      for (final NativeAlarmRun run in pending) {
+        await _database.updateAlarmState(run.alarmId, run.result);
+        final bool added = await _database.addRunIfAbsent(
+          AlarmRunsCompanion.insert(
+            alarmId: run.alarmId,
+            scheduledAtMs: run.scheduledAtEpochMs,
+            startedAtMs: run.startedAtEpochMs,
+            durationSeconds: run.durationSeconds,
+            result: run.result,
+            attempts: Value<int>(run.attempts < 1 ? 1 : run.attempts),
+            overrideReason: Value<String?>(run.message),
+          ),
+        );
+        if (added) inserted++;
+      }
+    });
+    await _native.confirmPendingRuns();
     if (inserted > 0) ref.invalidate(historyProvider);
     return inserted;
   }
@@ -375,6 +383,10 @@ class AlarmRepository {
   /// Le téléphone était éteint, ou l'application a été tuée : aucun événement terminal n'a été
   /// émis et le réveil reste `scheduled` avec un déclenchement révolu. Sans ce rattrapage il
   /// s'affiche indéfiniment comme à venir, avec une heure du passé.
+  ///
+  /// L'état ne suffit pas : une ligne d'historique accompagne le passage en `failed`, sinon la
+  /// nuit perdue disparaissait des stats — et la réconciliation, idempotente grâce à
+  /// `addRunIfAbsent`, ne la dupliquerait pas au démarrage suivant.
   Future<int> reconcileMissedAlarms() async {
     final DateTime now = DateTime.now();
     final List<Alarm> all = await _database.allAlarms();
@@ -394,8 +406,22 @@ class AlarmRepository {
       if (!now.isAfter(trigger.add(AlarmSchedule.modificationLockBefore))) {
         continue;
       }
+      final bool recorded = await _database.addRunIfAbsent(
+        AlarmRunsCompanion.insert(
+          alarmId: alarm.id,
+          scheduledAtMs: alarm.triggerAtMs,
+          startedAtMs: alarm.triggerAtMs,
+          durationSeconds: 0,
+          result: 'failed',
+          attempts: const Value<int>(1),
+          overrideReason: const Value<String?>(
+            'Réveil manqué : téléphone éteint ou application arrêtée à l\'heure prévue.',
+          ),
+        ),
+      );
       await _database.updateAlarmState(alarm.id, 'failed');
       repaired++;
+      if (recorded) ref.invalidate(historyProvider);
     }
     return repaired;
   }

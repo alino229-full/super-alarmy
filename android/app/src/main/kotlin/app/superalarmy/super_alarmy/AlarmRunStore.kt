@@ -22,25 +22,44 @@ class AlarmRunStore private constructor(context: Context) {
         write(runs)
     }
 
+    /**
+     * Retire la file et la met en attente d'acquittement.
+     *
+     * Les dénouements ne sont pas supprimés : ils passent dans une file « en vol » que [confirm]
+     * purge. Si l'interface meurt entre le transfert et l'enregistrement en base, le prochain
+     * appel renverra les mêmes lignes — la déduplication Flutter rend ce second versement
+     * muet, là où une purge immédiate les perdait à jamais.
+     */
     @Synchronized
     fun consume(): List<NativeAlarmRun> {
-        val runs = all()
-        if (runs.isNotEmpty()) preferences.edit().remove(KEY_RUNS).apply()
+        val runs = all() + readKey(KEY_INFLIGHT)
+        if (runs.isNotEmpty()) writeKey(KEY_INFLIGHT, runs)
+        preferences.edit().remove(KEY_RUNS).apply()
         return runs
     }
 
-    private fun all(): List<NativeAlarmRun> {
-        val raw = preferences.getString(KEY_RUNS, "[]") ?: "[]"
+    /** Acquitte le transfert : les dénouements sont enregistrés en base locale. */
+    @Synchronized
+    fun confirm() {
+        preferences.edit().remove(KEY_INFLIGHT).apply()
+    }
+
+    private fun all(): List<NativeAlarmRun> = readKey(KEY_RUNS)
+
+    private fun readKey(key: String): List<NativeAlarmRun> {
+        val raw = preferences.getString(key, "[]") ?: "[]"
         return runCatching {
             val array = JSONArray(raw)
             List(array.length()) { index -> fromJson(array.getJSONObject(index)) }
         }.getOrElse { emptyList() }
     }
 
-    private fun write(runs: List<NativeAlarmRun>) {
+    private fun write(runs: List<NativeAlarmRun>) = writeKey(KEY_RUNS, runs)
+
+    private fun writeKey(key: String, runs: List<NativeAlarmRun>) {
         val array = JSONArray()
         runs.forEach { array.put(toJson(it)) }
-        preferences.edit().putString(KEY_RUNS, array.toString()).apply()
+        preferences.edit().putString(key, array.toString()).apply()
     }
 
     private fun toJson(run: NativeAlarmRun) = JSONObject().apply {
@@ -78,6 +97,7 @@ class AlarmRunStore private constructor(context: Context) {
 
         private const val PREFERENCES = "super_alarmy_pending_runs"
         private const val KEY_RUNS = "runs"
+        private const val KEY_INFLIGHT = "inflight"
         private const val MAX_RUNS = 50
     }
 }
