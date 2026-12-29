@@ -32,6 +32,7 @@ import android.widget.ScrollView
 import android.widget.TextView
 import androidx.activity.ComponentActivity
 import androidx.activity.OnBackPressedCallback
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.core.content.ContextCompat
 import androidx.core.graphics.ColorUtils
 import androidx.core.view.ViewCompat
@@ -58,9 +59,15 @@ class ChallengeActivity : ComponentActivity(), SensorEventListener {
     private var finished = false
     private var sensorRegistered = false
     private var expectedAnswer = 0
+    private var hardwareRegistered = false
+    private val activityPermission = registerForActivityResult(ActivityResultContracts.RequestPermission()) {
+        if (!isFinishing && !isDestroyed && !finished && AlarmSession.alarmId == alarmId) {
+            registerMotionSensor()
+        }
+    }
     private val stepEngine by lazy {
         StepEngine(
-            hardwareAvailable = hasHardwareStepDetector(),
+            hardwareAvailable = hardwareRegistered,
             effort = StepEffort.forDifficulty(mission.difficulty, mission.target),
         )
     }
@@ -89,7 +96,7 @@ class ChallengeActivity : ComponentActivity(), SensorEventListener {
                 finish()
                 return
             }
-        if (!AlarmSession.isActive) {
+        if (AlarmSession.alarmId != alarmId) {
             finish()
             return
         }
@@ -104,12 +111,8 @@ class ChallengeActivity : ComponentActivity(), SensorEventListener {
             return
         }
 
-        setShowWhenLocked(true)
-        setTurnScreenOn(true)
-        window.addFlags(
-            WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON or
-                WindowManager.LayoutParams.FLAG_DISMISS_KEYGUARD,
-        )
+        showAlarmWhenLocked()
+        window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         configureSystemBars()
         blockBackWhileRinging()
         buildUi()
@@ -140,8 +143,6 @@ class ChallengeActivity : ComponentActivity(), SensorEventListener {
     }
 
     private fun configureSystemBars() {
-        window.statusBarColor = Color.TRANSPARENT
-        window.navigationBarColor = Color.TRANSPARENT
         WindowInsetsControllerCompat(window, window.decorView).apply {
             isAppearanceLightStatusBars = false
             isAppearanceLightNavigationBars = false
@@ -440,7 +441,10 @@ class ChallengeActivity : ComponentActivity(), SensorEventListener {
             ContextCompat.checkSelfPermission(this, Manifest.permission.ACTIVITY_RECOGNITION) !=
             PackageManager.PERMISSION_GRANTED
         ) {
-            requestPermissions(arrayOf(Manifest.permission.ACTIVITY_RECOGNITION), REQUEST_ACTIVITY)
+            // Attendre la réponse avant le premier échantillon : le moteur choisit
+            // sa source de comptage une seule fois, lors de son initialisation.
+            activityPermission.launch(Manifest.permission.ACTIVITY_RECOGNITION)
+            return
         }
         // L'accelerometre suffit a compter les pas : l'autorisation n'ajoute que le detecteur
         // materiel. La refuser ne doit jamais rendre la mission impossible.
@@ -465,7 +469,7 @@ class ChallengeActivity : ComponentActivity(), SensorEventListener {
         sensorRegistered =
             sensorManager.registerListener(this, accelerometer, SensorManager.SENSOR_DELAY_GAME)
         if (mission.type == WakeMissionType.STEPS) {
-            registerHardwareStepDetector()
+            hardwareRegistered = registerHardwareStepDetector()
             // Le gyroscope n'alimentait aucune mission physique : c'est pourtant lui qui
             // distingue une marche d'un poignet que l'on remue.
             sensorManager.getDefaultSensor(Sensor.TYPE_GYROSCOPE)?.let { gyroscope ->
@@ -480,39 +484,17 @@ class ChallengeActivity : ComponentActivity(), SensorEventListener {
      * Le capteur matériel applique un modèle de démarche entraîné par le constructeur. Quand il
      * existe, son verdict devient obligatoire : l'accéléromètre ne compte plus seul.
      */
-    private fun hasHardwareStepDetector(): Boolean {
+    private fun registerHardwareStepDetector(): Boolean {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q &&
             ContextCompat.checkSelfPermission(this, Manifest.permission.ACTIVITY_RECOGNITION) !=
             PackageManager.PERMISSION_GRANTED
         ) {
             return false
         }
-        return sensorManager.getDefaultSensor(Sensor.TYPE_STEP_DETECTOR) != null
-    }
-
-    private fun registerHardwareStepDetector() {
-        if (mission.type != WakeMissionType.STEPS) return
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q &&
-            ContextCompat.checkSelfPermission(this, Manifest.permission.ACTIVITY_RECOGNITION) !=
-            PackageManager.PERMISSION_GRANTED
-        ) {
-            return
-        }
-        sensorManager.getDefaultSensor(Sensor.TYPE_STEP_DETECTOR)?.let { detector ->
+        val detector = sensorManager.getDefaultSensor(Sensor.TYPE_STEP_DETECTOR) ?: return false
+        return runCatching {
             sensorManager.registerListener(this, detector, SensorManager.SENSOR_DELAY_FASTEST)
-        }
-    }
-
-    override fun onRequestPermissionsResult(
-        requestCode: Int,
-        permissions: Array<out String>,
-        grantResults: IntArray,
-    ) {
-        super.onRequestPermissionsResult(requestCode, permissions, grantResults)
-        if (requestCode != REQUEST_ACTIVITY) return
-        if (grantResults.firstOrNull() == PackageManager.PERMISSION_GRANTED) {
-            registerHardwareStepDetector()
-        }
+        }.getOrDefault(false)
     }
 
     override fun onSensorChanged(event: SensorEvent) {
@@ -580,7 +562,7 @@ class ChallengeActivity : ComponentActivity(), SensorEventListener {
     }
 
     private fun completeMission() {
-        if (finished) return
+        if (finished || isFinishing || isDestroyed || AlarmSession.alarmId != alarmId) return
         finished = true
         sensorManager.unregisterListener(this)
         val seconds = AlarmSession.elapsedSeconds()
@@ -786,7 +768,6 @@ class ChallengeActivity : ComponentActivity(), SensorEventListener {
 
     companion object {
         private const val EXTRA_MISSION_TYPE = "wake_mission_type"
-        private const val REQUEST_ACTIVITY = 4201
 
         fun alarmIntent(context: Context, alarmId: String, type: WakeMissionType) =
             Intent(context, ChallengeActivity::class.java).apply {

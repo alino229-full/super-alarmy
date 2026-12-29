@@ -66,8 +66,9 @@ class AlarmNativeApiImpl(private val activity: MainActivity) : AlarmNativeApi {
         val powerManager = activity.getSystemService(PowerManager::class.java)
         val audioManager = activity.getSystemService(AudioManager::class.java)
         val exact = Build.VERSION.SDK_INT < Build.VERSION_CODES.S || alarmManager.canScheduleExactAlarms()
-        val notifications = Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU ||
-            ContextCompat.checkSelfPermission(activity, Manifest.permission.POST_NOTIFICATIONS) == PackageManager.PERMISSION_GRANTED
+        val channel = notificationManager.getNotificationChannel(AlarmService.CHANNEL_ID)
+        val notifications = notificationManager.areNotificationsEnabled() &&
+            channel?.importance != NotificationManager.IMPORTANCE_NONE
         val fullScreen = Build.VERSION.SDK_INT < Build.VERSION_CODES.UPSIDE_DOWN_CAKE || notificationManager.canUseFullScreenIntent()
         val battery = powerManager.isIgnoringBatteryOptimizations(activity.packageName)
         val camera = ContextCompat.checkSelfPermission(activity, Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED
@@ -101,8 +102,25 @@ class AlarmNativeApiImpl(private val activity: MainActivity) : AlarmNativeApi {
     override fun openProtectionSettings(protection: String) {
         when (protection) {
             "camera" -> ActivityCompat.requestPermissions(activity, arrayOf(Manifest.permission.CAMERA), REQUEST_CAMERA)
-            "notifications" -> if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            "notifications" -> if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+                ContextCompat.checkSelfPermission(activity, Manifest.permission.POST_NOTIFICATIONS) !=
+                    PackageManager.PERMISSION_GRANTED &&
+                !activity.getPreferences(android.content.Context.MODE_PRIVATE)
+                    .getBoolean("notificationPromptShown", false)
+            ) {
+                activity.getPreferences(android.content.Context.MODE_PRIVATE)
+                    .edit().putBoolean("notificationPromptShown", true).apply()
                 ActivityCompat.requestPermissions(activity, arrayOf(Manifest.permission.POST_NOTIFICATIONS), REQUEST_NOTIFICATIONS)
+            } else {
+                val manager = activity.getSystemService(NotificationManager::class.java)
+                val channelBlocked = manager.areNotificationsEnabled() &&
+                    manager.getNotificationChannel(AlarmService.CHANNEL_ID)?.importance == NotificationManager.IMPORTANCE_NONE
+                val action = if (channelBlocked) Settings.ACTION_CHANNEL_NOTIFICATION_SETTINGS
+                    else Settings.ACTION_APP_NOTIFICATION_SETTINGS
+                activity.startActivity(Intent(action).apply {
+                    putExtra(Settings.EXTRA_APP_PACKAGE, activity.packageName)
+                    if (channelBlocked) putExtra(Settings.EXTRA_CHANNEL_ID, AlarmService.CHANNEL_ID)
+                })
             }
             "exact_alarm" -> if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
                 activity.startActivity(Intent(Settings.ACTION_REQUEST_SCHEDULE_EXACT_ALARM, packageUri()))

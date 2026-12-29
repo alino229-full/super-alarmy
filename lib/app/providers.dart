@@ -392,6 +392,7 @@ class AlarmRepository {
     final List<Alarm> all = await _database.allAlarms();
     int repaired = 0;
     for (final Alarm alarm in all) {
+      if (!alarm.enabled) continue;
       if (AlarmSchedule.csvTo(alarm.weekdaysCsv).isNotEmpty) continue;
       if (const <String>{
         'completed',
@@ -413,9 +414,9 @@ class AlarmRepository {
           startedAtMs: alarm.triggerAtMs,
           durationSeconds: 0,
           result: 'failed',
-          attempts: const Value<int>(1),
+          attempts: const Value<int>(0),
           overrideReason: const Value<String?>(
-            'Réveil manqué : téléphone éteint ou application arrêtée à l\'heure prévue.',
+            'Aucune fin de sonnerie enregistrée.',
           ),
         ),
       );
@@ -468,7 +469,8 @@ class AlarmRepository {
       triggerAt: trigger,
       kind: kind,
     );
-    await _native.schedule(
+    // Seul l'enregistrement depuis l'assistant doit transférer le brouillon photo.
+    await _native.reprogram(
       NativeAlarmRecord(
         id: alarm.id,
         triggerAtEpochMs: trigger.millisecondsSinceEpoch,

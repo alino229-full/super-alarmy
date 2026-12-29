@@ -7,10 +7,17 @@ import 'package:super_alarmy/data/app_database.dart';
 import 'package:super_alarmy/domain/alarm_models.dart';
 import 'package:super_alarmy/domain/alarm_sound.dart';
 import 'package:super_alarmy/features/alarms/alarm_wizard_page.dart';
+import 'package:super_alarmy/native/alarm_api.g.dart';
 import 'package:super_alarmy/native/alarm_native_repository.dart';
 
 class _ReferenceNativeRepository extends AlarmNativeRepository {
   String? preparedAlarmId;
+  (String, NativeMissionMode)? launched;
+
+  @override
+  Future<void> startMission(String alarmId, NativeMissionMode mode) async {
+    launched = (alarmId, mode);
+  }
 
   @override
   Future<void> prepareEnrollment(String? alarmId) async {
@@ -72,6 +79,16 @@ void main() {
     expect(native.preparedAlarmId, alarm.id);
     expect(find.text('3/5'), findsOneWidget);
     expect(find.text('Repère prêt'), findsOneWidget);
+    final Finder preview = find.text('Tester le repère');
+    await tester.ensureVisible(preview);
+    await tester.pumpAndSettle();
+    await tester.tap(preview);
+    await tester.pumpAndSettle();
+    expect(native.launched, (
+      'draft-enrollment',
+      NativeMissionMode.precisePlace,
+    ));
+    expect(find.text('3/5'), findsOneWidget);
     expect(tester.takeException(), isNull);
   });
 }

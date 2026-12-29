@@ -65,12 +65,12 @@ object CropMath {
         paddingFraction: Float,
     ): Region? {
         val bounded = clampBox(box, imageWidth, imageHeight) ?: return null
-        if (paddingFraction < 0f) return null
+        if (!paddingFraction.isFinite() || paddingFraction < 0f) return null
         val base = maxOf(bounded.right - bounded.left, bounded.bottom - bounded.top)
         val padding = (base * paddingFraction).toInt()
-        val side = base + 2 * padding
-        val centerX = (bounded.left + bounded.right) / 2
-        val centerY = (bounded.top + bounded.bottom) / 2
+        val side = minOf(base.toLong() + 2L * padding, imageWidth.toLong(), imageHeight.toLong()).toInt()
+        val centerX = bounded.left + (bounded.right - bounded.left) / 2
+        val centerY = bounded.top + (bounded.bottom - bounded.top) / 2
         val left = (centerX - side / 2).coerceIn(0, imageWidth - side)
         val top = (centerY - side / 2).coerceIn(0, imageHeight - side)
         return Region(left, top, left + side, top + side)
@@ -96,10 +96,9 @@ object CropMath {
         boxes.asSequence()
             .mapNotNull { paddedSquareAround(it, imageWidth, imageHeight, boxPaddingFraction) }
             .sortedByDescending { it.area }
+            .distinct()
             .take(maxBoxes.coerceAtLeast(0))
-            .forEach { candidate ->
-                if (regions.none { it == candidate }) regions += candidate
-            }
+            .toCollection(regions)
         centerSquare(imageWidth, imageHeight, centerCoverage)?.let { center ->
             if (regions.none { it == center }) regions += center
         }

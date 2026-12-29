@@ -17,22 +17,23 @@ class AlarmScheduler(private val context: Context) {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && !alarmManager.canScheduleExactAlarms()) {
             throw IllegalStateException("Autorisez les alarmes exactes dans les réglages Android.")
         }
-        store.upsert(record)
         scheduleAt(record, record.triggerAtEpochMs)
+        store.upsert(record)
     }
 
     fun reprogram(record: NativeAlarmRecord) {
-        cancelPending(record.id)
+        // Le même PendingIntent remplace l'échéance sans annuler l'ancienne avant autorisation.
         schedule(record)
     }
 
     fun cancel(id: String) {
         // Un réveil annulé n'a plus de cycle : sans cet oubli, un report
         // encore mémorisé retiendrait la protection jusqu'à son échéance.
-        AlarmCycle.clearSnooze(context, id)
+        cancelSnooze(id)
         cancelPending(id)
         store.remove(id)
         releaseRequestCode(context, id)
+        releaseRequestCode(context, "$id#snooze")
     }
 
     /**
@@ -53,9 +54,8 @@ class AlarmScheduler(private val context: Context) {
             runCatching {
                 val next = nextTrigger(record, now, rebaseOnClockChange)
                 if (next != null) {
-                    val updated = record.copy(triggerAtEpochMs = next)
-                    store.upsert(updated)
-                    scheduleAt(updated, next)
+                    val updated = record.atOccurrence(next)
+                    schedule(updated)
                 }
             }.onFailure { error ->
                 Log.e(TAG, "Réveil ${record.id} non reprogrammé", error)
@@ -78,7 +78,9 @@ class AlarmScheduler(private val context: Context) {
             AlarmCycle.clearSnooze(context, alarmId)
             return
         }
-        scheduleSnooze(alarmId, atMs, AlarmCycle.snoozeOriginalScheduledAtMs(context))
+        if (!scheduleSnooze(alarmId, atMs, AlarmCycle.snoozeOriginalScheduledAtMs(context))) {
+            Log.e(TAG, "Report de $alarmId non reprogrammé")
+        }
     }
 
     /**
@@ -87,11 +89,15 @@ class AlarmScheduler(private val context: Context) {
      * L'enregistrement d'un réveil ponctuel est volontairement conservé : la sonnerie, la mission
      * et le secours ciel en ont encore besoin. Il est purgé par [forgetIfConsumed] à l'arrêt.
      */
-    fun scheduleNextAfterFire(record: NativeAlarmRecord) {
-        val next = NextOccurrenceCalculator.compute(record, System.currentTimeMillis() + 1_000L) ?: return
-        val updated = record.copy(triggerAtEpochMs = next)
-        store.upsert(updated)
-        runCatching { scheduleAt(updated, next) }
+    fun scheduleNextAfterFire(record: NativeAlarmRecord): NativeAlarmRecord? {
+        val next = NextOccurrenceCalculator.compute(record, maxOf(System.currentTimeMillis(), record.triggerAtEpochMs)) ?: return null
+        val updated = record.atOccurrence(next)
+        return runCatching {
+            schedule(updated)
+            updated
+        }.onFailure { error ->
+            Log.e(TAG, "Prochaine occurrence de ${record.id} non programmée", error)
+        }.getOrNull()
     }
 
     /**
@@ -110,9 +116,7 @@ class AlarmScheduler(private val context: Context) {
             putExtra(EXTRA_ALARM_ID, id)
             // L'heure prévue voyage avec le rappel : l'enregistrement, lui, pointe déjà sur
             // l'occurrence suivante et donnerait à l'historique une heure prévue à venir.
-            if (originalScheduledAtMs > 0L) {
-                putExtra(AlarmService.EXTRA_SCHEDULED_AT, originalScheduledAtMs)
-            }
+            putExtra(AlarmService.EXTRA_SCHEDULED_AT, originalScheduledAtMs)
         }
         val operation = PendingIntent.getBroadcast(
             context,
@@ -123,7 +127,7 @@ class AlarmScheduler(private val context: Context) {
         val showIntent = PendingIntent.getActivity(
             context,
             requestCode,
-            MissionRouter.intent(context, id),
+            Intent(context, MainActivity::class.java),
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
         )
         val scheduled = runCatching {
@@ -160,6 +164,11 @@ class AlarmScheduler(private val context: Context) {
         }
     }
 
+    private fun NativeAlarmRecord.atOccurrence(trigger: Long) = copy(
+        triggerAtEpochMs = trigger,
+        lockAtEpochMs = trigger - (triggerAtEpochMs - lockAtEpochMs).coerceAtLeast(0L),
+    )
+
     private fun scheduleAt(record: NativeAlarmRecord, triggerAt: Long) {
         val requestCode = requestCodeFor(context, record.id)
         val fireIntent = Intent(context, AlarmReceiver::class.java).apply {
@@ -175,7 +184,7 @@ class AlarmScheduler(private val context: Context) {
         val showIntent = PendingIntent.getActivity(
             context,
             requestCode,
-            MainActivity.launchIntent(context, record.id),
+            Intent(context, MainActivity::class.java),
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
         )
         alarmManager.setAlarmClock(AlarmManager.AlarmClockInfo(triggerAt, showIntent), operation)

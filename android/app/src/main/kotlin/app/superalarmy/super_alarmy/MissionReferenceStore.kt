@@ -16,11 +16,19 @@ class MissionReferenceStore private constructor(context: Context) {
     private val preferences = context.getSharedPreferences(PREFERENCES, Context.MODE_PRIVATE)
     private val key: SecretKey by lazy { loadOrCreateKey() }
 
+    data class Reference(
+        val embeddings: List<FloatArray> = emptyList(),
+        val threshold: Double = ReferenceThreshold.BASE,
+        val captureCount: Int = 0,
+    )
+
     @Synchronized
-    fun appendEmbedding(alarmId: String, vector: FloatArray, thumbnailJpeg: ByteArray?) {
-        val current = getEmbeddings(alarmId).toMutableList()
-        while (current.size >= MAX_EMBEDDINGS) current.removeAt(0)
-        current.add(vector)
+    fun appendCapture(alarmId: String, vectors: List<FloatArray>, thumbnailJpeg: ByteArray?): Int {
+        require(vectors.isNotEmpty() && vectors.all { it.isNotEmpty() })
+        val previous = read(alarmId)
+        if (previous.captureCount >= MAX_CAPTURES) return previous.captureCount
+        val count = previous.captureCount + 1
+        val current = previous.embeddings + vectors
         val threshold = calibrateThreshold(current)
         val json = JSONObject().apply {
             val embeddings = JSONArray()
@@ -28,6 +36,7 @@ class MissionReferenceStore private constructor(context: Context) {
                 embeddings.put(JSONArray().apply { values.forEach { put(it.toDouble()) } })
             }
             put("embeddings", embeddings)
+            put("captureCount", count)
             put("threshold", threshold)
             put("capturedAt", System.currentTimeMillis())
             // Les empreintes v1 couvraient la scène entière : elles sont incompatibles avec les
@@ -35,30 +44,32 @@ class MissionReferenceStore private constructor(context: Context) {
             put("formatVersion", FORMAT_VERSION)
         }
         val editor = preferences.edit().putString(referenceKey(alarmId), encrypt(json.toString().toByteArray()))
-        if (thumbnailJpeg != null && preferences.getString(thumbnailKey(alarmId), null) == null) {
+        if (thumbnailJpeg != null && (count == 1 || !preferences.contains(thumbnailKey(alarmId)))) {
             editor.putString(thumbnailKey(alarmId), encrypt(thumbnailJpeg))
         }
         editor.apply()
+        return count
     }
 
     @Synchronized
-    fun getEmbeddings(alarmId: String): List<FloatArray> {
-        val encrypted = preferences.getString(referenceKey(alarmId), null) ?: return emptyList()
+    fun read(alarmId: String): Reference {
+        val encrypted = preferences.getString(referenceKey(alarmId), null) ?: return Reference()
         return runCatching {
             val json = JSONObject(String(decrypt(encrypted)))
-            if (json.optInt("formatVersion", 1) < FORMAT_VERSION) return emptyList()
+            if (json.optInt("formatVersion", 1) < FORMAT_VERSION) return Reference()
             val array = json.getJSONArray("embeddings")
-            List(array.length()) { index ->
+            val vectors = List(array.length()) { index ->
                 val values = array.getJSONArray(index)
                 FloatArray(values.length()) { valueIndex -> values.getDouble(valueIndex).toFloat() }
             }
-        }.getOrElse { emptyList() }
-    }
-
-    fun getThreshold(alarmId: String): Double {
-        val encrypted = preferences.getString(referenceKey(alarmId), null) ?: return BASE_THRESHOLD
-        return runCatching { JSONObject(String(decrypt(encrypted))).getDouble("threshold") }
-            .getOrDefault(BASE_THRESHOLD)
+            // Les anciens enregistrements ne distinguaient pas les recadrages des photos.
+            Reference(
+                vectors,
+                json.optDouble("threshold", ReferenceThreshold.BASE)
+                    .coerceIn(ReferenceThreshold.MINIMUM, ReferenceThreshold.BASE),
+                json.optInt("captureCount", vectors.size).coerceIn(0, minOf(MAX_CAPTURES, vectors.size)),
+            )
+        }.getOrElse { Reference() }
     }
 
     /**
@@ -73,7 +84,7 @@ class MissionReferenceStore private constructor(context: Context) {
 
     /** Nombre de vues réellement enregistrées : seule mesure fiable de l'avancement. */
     @Synchronized
-    fun count(alarmId: String): Int = getEmbeddings(alarmId).size
+    fun count(alarmId: String): Int = read(alarmId).captureCount
 
     @Synchronized
     fun clear(alarmId: String) {
@@ -113,7 +124,7 @@ class MissionReferenceStore private constructor(context: Context) {
         preferences.edit()
             .putString(referenceKey(alarmId), reference)
             .apply {
-                if (thumbnail != null) putString(thumbnailKey(alarmId), thumbnail)
+                putString(thumbnailKey(alarmId), thumbnail)
             }
             .remove(referenceKey(DRAFT_ID))
             .remove(thumbnailKey(DRAFT_ID))
@@ -133,8 +144,6 @@ class MissionReferenceStore private constructor(context: Context) {
     /** Délégué à [ReferenceThreshold], où la règle est vérifiable par des tests. */
     private fun calibrateThreshold(embeddings: List<FloatArray>): Double =
         ReferenceThreshold.forEmbeddings(embeddings)
-
-    private fun cosine(a: FloatArray, b: FloatArray): Double = EmbeddingMath.cosine(a, b)
 
     private fun encrypt(data: ByteArray): String {
         val cipher = Cipher.getInstance(TRANSFORMATION)
@@ -201,8 +210,6 @@ class MissionReferenceStore private constructor(context: Context) {
         private const val TRANSFORMATION = "AES/GCM/NoPadding"
         private const val IV_SIZE = 12
 
-        /** Seuil par défaut avant qu'une seconde vue ne permette la calibration. */
-        private const val MAX_EMBEDDINGS = 14
-        private val BASE_THRESHOLD = ReferenceThreshold.BASE
+        const val MAX_CAPTURES = 5
     }
 }

@@ -12,6 +12,12 @@ class _FakeNativeRepository extends AlarmNativeRepository {
   int cancelCalls = 0;
   int deleteCalls = 0;
   final List<NativeAlarmRecord> scheduled = <NativeAlarmRecord>[];
+  final List<NativeAlarmRecord> reprogrammed = <NativeAlarmRecord>[];
+
+  @override
+  Future<void> reprogram(NativeAlarmRecord alarm) async {
+    reprogrammed.add(alarm);
+  }
 
   @override
   Future<void> cancel(String alarmId) async {
@@ -89,8 +95,9 @@ void main() {
     final Alarm reactivated = (await database.findAlarm(alarm.id))!;
     expect(reactivated.enabled, isTrue);
     expect(reactivated.state, 'scheduled');
-    expect(native.scheduled, hasLength(1));
-    expect(native.scheduled.single.id, alarm.id);
+    expect(native.scheduled, isEmpty, reason: 'Préserver le brouillon photo');
+    expect(native.reprogrammed.single.id, alarm.id);
+    expect(native.reprogrammed.single.missionPlanJson, alarm.missionPlanJson);
     expect(native.deleteCalls, 0);
   });
 

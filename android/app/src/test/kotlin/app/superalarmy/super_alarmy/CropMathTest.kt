@@ -9,6 +9,23 @@ import org.junit.Test
 
 class CropMathTest {
     @Test
+    fun `un objet proche reste analysable même si sa marge dépasse le capteur`() {
+        assertEquals(
+            CropMath.Region(160, 0, 640, 480),
+            CropMath.paddedSquareAround(Box(170, 0, 640, 480), 640, 480, 0.25f),
+        )
+    }
+
+    @Test
+    fun `deux détections identiques ne masquent pas le second objet`() {
+        val box = Box(50, 50, 250, 250)
+        val regions = CropMath.candidateRegions(
+            640, 480, listOf(box, box, Box(350, 50, 450, 150)), 2, 0.9f, 0.25f,
+        )
+        assertTrue(CropMath.Region(325, 25, 475, 175) in regions)
+    }
+
+    @Test
     fun `centerSquare couvre le petit côté et reste centrée`() {
         val region = CropMath.centerSquare(640, 480, coverage = 0.9f)
         assertNotNull(region)

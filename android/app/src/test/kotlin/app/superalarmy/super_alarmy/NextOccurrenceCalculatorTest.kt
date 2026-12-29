@@ -51,6 +51,17 @@ class NextOccurrenceCalculatorTest {
     }
 
     @Test
+    fun `un dimanche sans 2h30 ne décale pas le réveil du lundi`() {
+        val paris = ZoneId.of("Europe/Paris")
+        val after = ZonedDateTime.of(2026, 3, 29, 8, 0, 0, 0, paris)
+        val monday = ZonedDateTime.of(2026, 3, 30, 2, 30, 0, 0, paris)
+        assertEquals(
+            monday.toInstant().toEpochMilli(),
+            NextOccurrenceCalculator.compute(alarm(2, 30, listOf(1)), after.toInstant().toEpochMilli(), paris),
+        )
+    }
+
+    @Test
     fun `a one shot alarm has no native recurrence`() {
         assertNull(NextOccurrenceCalculator.compute(alarm(7, 0, emptyList()), 0, zone))
     }

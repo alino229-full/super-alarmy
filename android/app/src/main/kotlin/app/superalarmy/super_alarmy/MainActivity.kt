@@ -26,8 +26,6 @@ class MainActivity : FlutterActivity() {
         launchRoute = intent.getStringExtra(EXTRA_ROUTE)
         super.onCreate(savedInstanceState)
         AlarmSession.restore(this)
-        setShowWhenLocked(true)
-        setTurnScreenOn(true)
         if (AlarmSession.isActive) engageAlarmMode()
     }
 
@@ -136,10 +134,8 @@ class MainActivity : FlutterActivity() {
     }
 
     private fun engageAlarmMode() {
-        window.addFlags(
-            WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON or
-                WindowManager.LayoutParams.FLAG_DISMISS_KEYGUARD,
-        )
+        showAlarmWhenLocked()
+        window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         runCatching {
             getSystemService(KeyguardManager::class.java)?.requestDismissKeyguard(this, null)
         }

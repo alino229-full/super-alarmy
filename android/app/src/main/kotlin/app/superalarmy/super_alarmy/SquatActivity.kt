@@ -74,7 +74,7 @@ class SquatActivity : ComponentActivity() {
     private val ticker = object : Runnable {
         override fun run() {
             if (finished) return
-            if (!AlarmSession.isActive) {
+            if (AlarmSession.alarmId != alarmId) {
                 finish()
                 return
             }
@@ -106,8 +106,7 @@ class SquatActivity : ComponentActivity() {
         target = mission.target.coerceAtLeast(1)
         engine = SquatPoseEngine(SquatEffort.forDifficulty(mission.difficulty))
 
-        setShowWhenLocked(true)
-        setTurnScreenOn(true)
+        showAlarmWhenLocked()
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         blockBackWhileRinging()
 
@@ -492,7 +491,7 @@ class SquatActivity : ComponentActivity() {
     }
 
     private fun completeMission() {
-        if (finished) return
+        if (finished || isFinishing || isDestroyed || AlarmSession.alarmId != alarmId) return
         finished = true
         handler.removeCallbacks(ticker)
         runCatching { cameraProvider?.unbindAll() }

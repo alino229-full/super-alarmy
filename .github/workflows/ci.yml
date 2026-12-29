@@ -47,6 +47,11 @@ jobs:
       # Les greffons Flutter sont résolus par Gradle : sans cette étape, la configuration du
       # projet Android échoue avant même de compiler.
       - run: flutter pub get
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '9.4.1'
+      - name: Configurer les SDK Android et Flutter
+        run: printf 'flutter.sdk=%s\nsdk.dir=%s\n' "$FLUTTER_ROOT" "$ANDROID_HOME" > android/local.properties
       - name: Tests unitaires Android
         working-directory: android
-        run: ./gradlew --no-daemon :app:testDebugUnitTest
+        run: gradle --no-daemon :app:testDebugUnitTest

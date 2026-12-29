@@ -1,8 +1,19 @@
+import java.util.Properties
+
 plugins {
     id("com.android.application")
     // The Flutter Gradle Plugin must be applied after the Android and Kotlin Gradle plugins.
     id("dev.flutter.flutter-gradle-plugin")
 }
+
+val internalBuild = providers.environmentVariable("SUPER_ALARMY_INTERNAL_BUILD").orNull == "true"
+val signingProperties = Properties()
+val signingFile = rootProject.file("key.properties")
+if (!internalBuild && signingFile.isFile) {
+    signingFile.inputStream().use { signingProperties.load(it) }
+}
+val releaseConfigured = listOf("storeFile", "storePassword", "keyAlias", "keyPassword")
+    .all { !signingProperties.getProperty(it).isNullOrBlank() }
 
 android {
     namespace = "app.superalarmy.super_alarmy"
@@ -23,10 +34,24 @@ android {
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }
 
+    signingConfigs {
+        if (releaseConfigured) {
+            create("production") {
+                storeFile = rootProject.file(signingProperties.getProperty("storeFile"))
+                storePassword = signingProperties.getProperty("storePassword")
+                keyAlias = signingProperties.getProperty("keyAlias")
+                keyPassword = signingProperties.getProperty("keyPassword")
+            }
+        }
+    }
+
     buildTypes {
         release {
-            // Signature interne uniquement. Une clé de diffusion sera créée après le naming.
-            signingConfig = signingConfigs.getByName("debug")
+            signingConfig = when {
+                internalBuild -> signingConfigs.getByName("debug")
+                releaseConfigured -> signingConfigs.getByName("production")
+                else -> null
+            }
             proguardFiles(
                 getDefaultProguardFile("proguard-android-optimize.txt"),
                 "proguard-rules.pro",
@@ -37,6 +62,18 @@ android {
     androidResources {
         noCompress += "tflite"
         noCompress += "task"
+    }
+}
+
+if (!internalBuild && !releaseConfigured) {
+    tasks.matching { it.name == "preReleaseBuild" }.configureEach {
+        doFirst {
+            throw GradleException(
+                "Signature absente ou incomplète. Renseignez android/key.properties " +
+                    "(storeFile, storePassword, keyAlias, keyPassword). " +
+                    "Pour un essai interne uniquement, définissez SUPER_ALARMY_INTERNAL_BUILD=true.",
+            )
+        }
     }
 }
 

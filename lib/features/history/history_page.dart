@@ -73,15 +73,19 @@ class _SummaryStrip extends StatelessWidget {
         color: AppColors.surface,
         borderRadius: BorderRadius.circular(20),
       ),
-      child: Row(
+      child: Wrap(
+        spacing: 20,
+        runSpacing: 12,
         children: <Widget>[
           _Metric(value: '$completed', label: 'accomplis'),
-          const SizedBox(width: 16),
-          Container(width: 1, height: 42, color: AppColors.divider),
-          const SizedBox(width: 16),
-          _Metric(value: '${runs.length}', label: 'réveils joués'),
-          const Spacer(),
-          const Icon(Icons.trending_up_rounded, color: AppColors.cobalt),
+          _Metric(
+            value: '${runs.where((r) => r.result == 'overridden').length}',
+            label: 'abandonnés',
+          ),
+          _Metric(
+            value: '${runs.where((r) => r.result == 'failed').length}',
+            label: 'en échec',
+          ),
         ],
       ),
     );
@@ -108,6 +112,10 @@ class _RunTile extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final bool success = run.result == 'completed';
+    final detail = run.overrideReason?.trim() ?? '';
+    final missed =
+        run.result == 'failed' &&
+        (run.attempts == 0 || detail.startsWith('Réveil manqué'));
     return ListTile(
       contentPadding: const EdgeInsets.symmetric(vertical: 8),
       leading: Container(
@@ -123,15 +131,23 @@ class _RunTile extends StatelessWidget {
           color: success ? const Color(0xFF55D79D) : AppColors.amber,
         ),
       ),
-      title: Text(success ? 'Engagement accompli' : 'Réveil abandonné'),
+      title: Text(switch (run.result) {
+        'completed' => 'Engagement accompli',
+        'overridden' => 'Réveil abandonné',
+        'failed' => missed ? 'Réveil manqué' : 'Réveil interrompu',
+        _ => 'Résultat inconnu',
+      }),
       subtitle: Text(
         '${DateFormat('EEE d MMM · HH:mm', 'fr_FR').format(DateTime.fromMillisecondsSinceEpoch(run.startedAtMs))}'
-        '${run.durationSeconds > 0 ? ' · ${_formatDuration(run.durationSeconds)}' : ''}',
+        '${run.durationSeconds > 0 ? ' · ${_formatDuration(run.durationSeconds)}' : ''}'
+        '${run.result == 'failed' && !missed && detail.isNotEmpty ? '\n$detail' : ''}',
       ),
-      trailing: Text(
-        '${run.attempts} essai${run.attempts > 1 ? 's' : ''}',
-        style: Theme.of(context).textTheme.bodySmall,
-      ),
+      trailing: missed
+          ? null
+          : Text(
+              '${run.attempts} essai${run.attempts > 1 ? 's' : ''}',
+              style: Theme.of(context).textTheme.bodySmall,
+            ),
     );
   }
 }

@@ -262,11 +262,14 @@ class AlarmService : Service() {
         val uri = soundCandidates.getOrNull(soundCandidateIndex)
         if (uri == null) {
             Log.e(TAG, "Aucune source de sonnerie n'a pu être lue")
+            if (soundPlan.backupSound) startBackupSound()
             return
         }
         soundCandidateIndex++
+        var openingPlayer: MediaPlayer? = null
         val player = runCatching {
             MediaPlayer().apply {
+                openingPlayer = this
                 setAudioAttributes(
                     AudioAttributes.Builder()
                         .setUsage(AudioAttributes.USAGE_ALARM)
@@ -277,9 +280,17 @@ class AlarmService : Service() {
                 isLooping = true
                 val opening = openingFraction().toFloat()
                 setVolume(opening, opening)
-                setOnPreparedListener { prepared -> runCatching { prepared.start() } }
+                setOnPreparedListener { prepared ->
+                    if (mediaPlayer === prepared) {
+                        runCatching { prepared.start() }.onFailure {
+                            mediaPlayer = null
+                            runCatching { prepared.release() }
+                            openNextSoundCandidate()
+                        }
+                    }
+                }
                 setOnErrorListener { failed, what, extra ->
-                    Log.w(TAG, "Sonnerie $uri en échec ($what/$extra), candidat suivant")
+                    Log.w(TAG, "Sonnerie en échec ($what/$extra), candidat suivant")
                     // Une erreur arrivée après la libération ne doit rien relancer : la sonnerie
                     // est déjà terminée, ou une autre source joue.
                     if (mediaPlayer === failed) {
@@ -292,7 +303,8 @@ class AlarmService : Service() {
                 prepareAsync()
             }
         }.onFailure { error ->
-            Log.w(TAG, "Source de sonnerie indisponible : $uri", error)
+            runCatching { openingPlayer?.release() }
+            Log.w(TAG, "Source de sonnerie indisponible : ${error.javaClass.simpleName}")
         }.getOrNull()
         if (player == null) {
             openNextSoundCandidate()
@@ -567,7 +579,6 @@ class AlarmService : Service() {
             .setContentTitle("Il est temps de vous lever")
             .setContentText(reason.ifBlank { "Votre engagement vous attend." })
             .setCategory(Notification.CATEGORY_ALARM)
-            .setPriority(Notification.PRIORITY_MAX)
             .setOngoing(true)
             .setAutoCancel(false)
             .setVisibility(Notification.VISIBILITY_PUBLIC)
@@ -607,7 +618,7 @@ class AlarmService : Service() {
         const val ACTION_SNOOZE = "app.superalarmy.action.SNOOZE_ALARM"
         const val EXTRA_SCHEDULED_AT = "scheduled_at"
         private const val TAG = "SuperAlarmyService"
-        private const val CHANNEL_ID = "super_alarmy_ringing"
+        const val CHANNEL_ID = "super_alarmy_ringing"
         private const val NOTIFICATION_ID = 4107
         private const val WATCHDOG_INTERVAL_MS = 2_500L
         private const val GENTLE_START = 0.12

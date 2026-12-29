@@ -37,8 +37,6 @@ import androidx.core.content.ContextCompat
 import androidx.core.view.ViewCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
-import app.superalarmy.super_alarmy.bridge.NativeAlarmEvent
-import app.superalarmy.super_alarmy.bridge.NativeAlarmState
 import app.superalarmy.super_alarmy.bridge.NativeMissionMode
 import com.google.mediapipe.framework.image.BitmapImageBuilder
 import com.google.mediapipe.tasks.core.BaseOptions
@@ -81,13 +79,16 @@ class MissionActivity : ComponentActivity(), SensorEventListener {
     private val referenceStore by lazy { MissionReferenceStore.get(this) }
 
     private lateinit var alarmId: String
-    private var mode: NativeMissionMode = NativeMissionMode.PRECISE_PLACE
+    private val isDraft get() = alarmId == MissionReferenceStore.DRAFT_ID
+    private val isPreview get() = isDraft && mode == NativeMissionMode.PRECISE_PLACE
+    @Volatile private var mode: NativeMissionMode = NativeMissionMode.PRECISE_PLACE
     private var referenceLabel: String = ""
     private var alarmReason: String = ""
     private var alarmHour: Int = 0
     private var alarmMinute: Int = 0
     private var cameraProvider: ProcessCameraProvider? = null
     private var hasReference = false
+    private var reference = MissionReferenceStore.Reference()
     private var latestEmbedding: FloatArray? = null
     private var latestBitmap: Bitmap? = null
 
@@ -106,8 +107,8 @@ class MissionActivity : ComponentActivity(), SensorEventListener {
     private var enrollmentCount = 0
     private val skyFrames = ArrayDeque<Boolean>()
     private var lastAnalysisAt = 0L
-    private var processing = false
-    private var finished = false
+    @Volatile private var processing = false
+    @Volatile private var finished = false
 
     /**
      * Rotation cumulée depuis la dernière capture d'enrôlement, en radians.
@@ -117,17 +118,18 @@ class MissionActivity : ComponentActivity(), SensorEventListener {
      */
     private var rotationAccumulatorRad = 0f
     private var lastGyroTimestampNs = 0L
-    private var capturingEnrollment = false
+    @Volatile private var capturingEnrollment = false
 
     private val ticker = object : Runnable {
         override fun run() {
             if (finished) return
             // La sonnerie peut être arrêtée ailleurs (dérogation) : l'écran doit se retirer seul.
-            if (mode != NativeMissionMode.ENROLLMENT && !AlarmSession.isActive) {
+            val sessionChanged = if (isDraft) AlarmSession.isActive else AlarmSession.alarmId != alarmId
+            if (sessionChanged) {
                 finish()
                 return
             }
-            if (mode == NativeMissionMode.PRECISE_PLACE && !hasReference &&
+            if (!isDraft && mode == NativeMissionMode.PRECISE_PLACE && !hasReference &&
                 AlarmSession.isSkyFallbackAvailable()
             ) {
                 switchToSky()
@@ -142,8 +144,14 @@ class MissionActivity : ComponentActivity(), SensorEventListener {
         alarmId = intent.getStringExtra(AlarmScheduler.EXTRA_ALARM_ID) ?: run { finish(); return }
         mode = NativeMissionMode.ofRaw(intent.getIntExtra(EXTRA_MODE, 0)) ?: NativeMissionMode.PRECISE_PLACE
 
-        setShowWhenLocked(true)
-        setTurnScreenOn(true)
+        if (!isDraft) {
+            AlarmSession.restore(this)
+            if (AlarmSession.alarmId != alarmId) {
+                finish()
+                return
+            }
+            showAlarmWhenLocked()
+        }
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         blockBackWhileRinging()
 
@@ -152,10 +160,14 @@ class MissionActivity : ComponentActivity(), SensorEventListener {
         alarmReason = record?.reason.orEmpty()
         alarmHour = (record?.hour ?: 0L).toInt()
         alarmMinute = (record?.minute ?: 0L).toInt()
-        hasReference = referenceStore.count(alarmId) > 0
-        enrollmentCount = referenceStore.count(MissionReferenceStore.DRAFT_ID)
+        if (mode == NativeMissionMode.ENROLLMENT) {
+            enrollmentCount = referenceStore.count(MissionReferenceStore.DRAFT_ID)
+        } else if (mode == NativeMissionMode.PRECISE_PLACE) {
+            reference = referenceStore.read(alarmId)
+            hasReference = reference.embeddings.isNotEmpty()
+        }
 
-        if (mode != NativeMissionMode.ENROLLMENT) {
+        if (!isDraft && mode != NativeMissionMode.ENROLLMENT) {
             if (AlarmSession.isActive) AlarmSession.registerMissionAttempt()
             // Sans repère enregistré, seule la preuve du ciel reste possible.
             if (!hasReference && AlarmSession.isSkyFallbackAvailable()) {
@@ -177,11 +189,11 @@ class MissionActivity : ComponentActivity(), SensorEventListener {
     // sonnerie et détruit la caméra qui vient de s'ouvrir.
     override fun onStart() {
         super.onStart()
-        AlarmSession.uiVisible()
+        if (::alarmId.isInitialized && !isDraft) AlarmSession.uiVisible()
     }
 
     override fun onStop() {
-        AlarmSession.uiHidden()
+        if (::alarmId.isInitialized && !isDraft) AlarmSession.uiHidden()
         super.onStop()
     }
 
@@ -191,7 +203,7 @@ class MissionActivity : ComponentActivity(), SensorEventListener {
      */
     override fun onUserLeaveHint() {
         super.onUserLeaveHint()
-        if (finished || mode == NativeMissionMode.ENROLLMENT || !AlarmSession.isActive) return
+        if (finished || isDraft || AlarmSession.alarmId != alarmId) return
         runCatching { startActivity(MissionRouter.intent(this, alarmId)) }
     }
 
@@ -200,7 +212,7 @@ class MissionActivity : ComponentActivity(), SensorEventListener {
             this,
             object : OnBackPressedCallback(true) {
                 override fun handleOnBackPressed() {
-                    if (AlarmSession.isActive && mode != NativeMissionMode.ENROLLMENT) return
+                    if (!isDraft && AlarmSession.alarmId == alarmId) return
                     finish()
                 }
             },
@@ -208,8 +220,6 @@ class MissionActivity : ComponentActivity(), SensorEventListener {
     }
 
     private fun buildUi(hour: Long?, minute: Long?, reason: String?) {
-        window.statusBarColor = Color.TRANSPARENT
-        window.navigationBarColor = Color.TRANSPARENT
         WindowInsetsControllerCompat(window, window.decorView).apply {
             isAppearanceLightStatusBars = false
             isAppearanceLightNavigationBars = false
@@ -260,7 +270,7 @@ class MissionActivity : ComponentActivity(), SensorEventListener {
             setShadowLayer(dp(12).toFloat(), 0f, dp(2).toFloat(), SHADOW)
         }
         reasonText = TextView(this).apply {
-            text = reason.orEmpty()
+            text = if (isPreview) "Essai sans sonnerie" else reason.orEmpty()
             setTextColor(CHALK)
             textSize = 16f
             maxLines = 1
@@ -346,11 +356,11 @@ class MissionActivity : ComponentActivity(), SensorEventListener {
             setOnClickListener { switchToSky() }
         }
         val emergencyButton = Button(this).apply {
-            text = "Urgence"
+            text = if (isPreview) "Quitter l’essai" else "Urgence"
             setTextColor(STEEL)
             setBackgroundColor(Color.TRANSPARENT)
             visibility = if (mode == NativeMissionMode.ENROLLMENT) View.GONE else View.VISIBLE
-            setOnClickListener { openEmergency() }
+            setOnClickListener { if (isPreview) finish() else openEmergency() }
         }
 
         bottomPanel.addView(statusText, LinearLayout.LayoutParams(-1, -2))
@@ -428,7 +438,7 @@ class MissionActivity : ComponentActivity(), SensorEventListener {
 
     /** Bouton de report, affiché seulement tant que le quota du réveil le permet. */
     private fun buildSnoozeButton(): View? {
-        if (mode == NativeMissionMode.ENROLLMENT) return null
+        if (isDraft || mode == NativeMissionMode.ENROLLMENT) return null
         val remaining = SnoozePolicy.remaining(this, alarmId)
         if (remaining <= 0) return null
         val minutes = SnoozePolicy.minutes(this, alarmId)
@@ -455,7 +465,7 @@ class MissionActivity : ComponentActivity(), SensorEventListener {
         statusText.text = when {
             finished -> "Accompli"
             mode == NativeMissionMode.ENROLLMENT -> when {
-                enrollmentCount >= MIN_ENROLLMENT_CAPTURES -> "$enrollmentCount vues · prêt"
+                capturingEnrollment -> "Enregistrement en cours…"
                 !moving -> challenge.label
                 enrollmentCount > 0 && !angleVariationSatisfied() -> "Changez d'angle"
                 else -> "Cadrez $referenceLabel dans le viseur"
@@ -465,12 +475,13 @@ class MissionActivity : ComponentActivity(), SensorEventListener {
                 !moving -> challenge.label
                 else -> "${skyFrames.count { it }} / $SKY_REQUIRED"
             }
+            isPreview && !hasReference -> "Reprenez les photos du repère"
             !hasReference -> "Repère absent · ciel dans ${countdown()}"
             else -> PlaceMatchPolicy.prompt(
                 referenceLabel = referenceLabel,
                 consecutive = consecutiveMatches,
                 lastScore = lastVerifyScore,
-                threshold = referenceStore.getThreshold(alarmId),
+                threshold = reference.threshold,
                 required = REQUIRED_MATCHES,
             )
         }
@@ -497,14 +508,14 @@ class MissionActivity : ComponentActivity(), SensorEventListener {
 
         if (mode == NativeMissionMode.ENROLLMENT) {
             captureButton.text = if (enrollmentCount >= MIN_ENROLLMENT_CAPTURES) {
-                "Terminer"
+                "Ajouter la vue ${(enrollmentCount + 1).coerceAtMost(MAX_ENROLLMENT_CAPTURES)}/$MAX_ENROLLMENT_CAPTURES"
             } else {
                 "Enregistrer ${enrollmentCount + 1}/$MIN_ENROLLMENT_CAPTURES"
             }
             return
         }
 
-        val skyReady = AlarmSession.isSkyFallbackAvailable()
+        val skyReady = !isDraft && AlarmSession.isSkyFallbackAvailable()
         skyButton.visibility = if (mode != NativeMissionMode.SKY_FALLBACK && skyReady) {
             View.VISIBLE
         } else {
@@ -548,6 +559,7 @@ class MissionActivity : ComponentActivity(), SensorEventListener {
         objectDetector = ObjectDetection.getClient(
             ObjectDetectorOptions.Builder()
                 .setDetectorMode(ObjectDetectorOptions.SINGLE_IMAGE_MODE)
+                .enableMultipleObjects()
                 .build(),
         )
     }
@@ -570,28 +582,13 @@ class MissionActivity : ComponentActivity(), SensorEventListener {
             onSuccess = { true },
             onFailure = { error ->
                 Log.e(TAG, "Modèle MediaPipe indisponible", error)
-                if (mode == NativeMissionMode.ENROLLMENT) {
+                if (isDraft || mode == NativeMissionMode.ENROLLMENT) {
                     statusText.text = "Modèle indisponible"
                     return@fold false
                 }
-                AlarmEventBridge.send(
-                    NativeAlarmEvent(
-                        alarmId = alarmId,
-                        state = NativeAlarmState.FAILED,
-                        occurredAtEpochMs = System.currentTimeMillis(),
-                        scheduledAtEpochMs = AlarmSession.scheduledAtMs,
-                        startedAtEpochMs = AlarmSession.startedAtMs,
-                        durationSeconds = AlarmSession.elapsedSeconds(),
-                        attempts = AlarmSession.attempts.toLong(),
-                        message = "Modèle local indisponible : ${error.javaClass.simpleName}",
-                    ),
-                )
-                // Le réveil ne doit pas devenir insoluble : la preuve du ciel prend le relais.
-                switchToSky()
-                cameraExecutor = Executors.newSingleThreadExecutor()
-                startCamera()
-                handler.post(ticker)
-                false
+                // Le réveil reste actif. Le secours devient disponible au délai choisi.
+                hasReference = false
+                true
             },
         )
     }
@@ -609,6 +606,7 @@ class MissionActivity : ComponentActivity(), SensorEventListener {
     private fun startCamera() {
         val providerFuture = ProcessCameraProvider.getInstance(this)
         providerFuture.addListener({
+            if (isDestroyed || isFinishing || finished) return@addListener
             runCatching {
                 val provider = providerFuture.get()
                 cameraProvider = provider
@@ -654,16 +652,17 @@ class MissionActivity : ComponentActivity(), SensorEventListener {
                     swapEnrollmentBitmap(bitmap)
                     bitmapRetained = true
                     runOnUiThread {
-                        captureButton.isEnabled = true
+                        captureButton.isEnabled = !capturingEnrollment && latestEmbedding != null
                         refreshChrome()
                     }
                 }
                 else -> {
+                    if (!hasReference) return
                     // La comparaison attend la localisation de l'objet : la frame reste retenue
                     // jusqu'à ce que scorePlace ait fini, comme pour la labellisation ciel.
+                    locateThenScore(bitmap)
                     bitmapRetained = true
                     asyncPending = true
-                    locateThenScore(bitmap)
                 }
             }
         } catch (error: Throwable) {
@@ -698,7 +697,7 @@ class MissionActivity : ComponentActivity(), SensorEventListener {
             try {
                 embed(crop)
             } finally {
-                crop.recycle()
+                if (crop !== bitmap) crop.recycle()
             }
         }.getOrNull()
     }
@@ -720,11 +719,11 @@ class MissionActivity : ComponentActivity(), SensorEventListener {
         }
         detector.process(InputImage.fromBitmap(bitmap, 0))
             .addOnSuccessListener { objects ->
-                runOnAnalyzer { scorePlace(bitmap, objects.map { it.boundingBox }) }
+                runOnAnalyzer(bitmap) { scorePlace(bitmap, objects.map { it.boundingBox }) }
             }
             .addOnFailureListener { error ->
                 Log.w(TAG, "Localisation impossible : cadrage central seul", error)
-                runOnAnalyzer { scorePlace(bitmap, emptyList()) }
+                runOnAnalyzer(bitmap) { scorePlace(bitmap, emptyList()) }
             }
     }
 
@@ -734,15 +733,15 @@ class MissionActivity : ComponentActivity(), SensorEventListener {
      * Un rappel ML Kit qui survitrait à l'activité ne doit ni planter sur un exécuteur éteint,
      * ni laisser une frame retenue : chaque sortie passe par [finishAnalysisFrame].
      */
-    private fun runOnAnalyzer(block: () -> Unit) {
-        if (finished || isFinishing) {
-            processing = false
+    private fun runOnAnalyzer(bitmap: Bitmap, block: () -> Unit) {
+        if (finished || isFinishing || isDestroyed) {
+            finishAnalysisFrame(bitmap)
             return
         }
         runCatching { cameraExecutor.execute(block) }
             .onFailure { error ->
                 Log.w(TAG, "Analyse arrêtée", error)
-                processing = false
+                finishAnalysisFrame(bitmap)
             }
     }
 
@@ -752,16 +751,16 @@ class MissionActivity : ComponentActivity(), SensorEventListener {
      * La validation du matin ne réclame aucun mouvement : elle cherche l'objet parmi **toutes**
      * les vues enrôlées (chaque recadrage candidat est confronté à chaque empreinte et le meilleur
      * score gagne). Un objet vu de face, de biais ou déplacé reste reconnu par la vue qui lui
-     * correspond ; trois frames consécutives au-dessus du seuil valident la preuve.
+     * correspond. La même règle s'applique à l'essai et au réveil.
      */
     private fun scorePlace(bitmap: Bitmap, boxes: List<Rect>) {
         try {
-            val references = referenceStore.getEmbeddings(alarmId)
+            val references = reference.embeddings
             if (references.isEmpty()) {
                 hasReference = false
                 return
             }
-            val threshold = referenceStore.getThreshold(alarmId)
+            val threshold = reference.threshold
             val regions = CropMath.candidateRegions(
                 imageWidth = bitmap.width,
                 imageHeight = bitmap.height,
@@ -776,7 +775,7 @@ class MissionActivity : ComponentActivity(), SensorEventListener {
                     Bitmap.createBitmap(bitmap, region.left, region.top, region.width, region.height)
                 }.getOrNull() ?: continue
                 val embedding = runCatching { embed(crop) }.getOrNull()
-                crop.recycle()
+                if (crop !== bitmap) crop.recycle()
                 if (embedding == null) continue
                 val score = references.maxOf { EmbeddingMath.cosine(embedding, it) }
                 if (score > bestScore) bestScore = score
@@ -800,12 +799,12 @@ class MissionActivity : ComponentActivity(), SensorEventListener {
                 )
             }
             val previous = consecutiveMatches
-            // Aucun défi gyroscopique ici : les vues enrôlées sous des angles différents au coucher
-            // rendent une fixation immobile reconnaissable. La série de frames consécutives porte
-            // seule l'exigence anti-fraude.
             consecutiveMatches = PlaceMatchPolicy.nextConsecutive(previous, bestScore, threshold)
-            runOnUiThread { refreshChrome() }
-            if (consecutiveMatches >= REQUIRED_MATCHES) completeMission()
+            runOnUiThread {
+                if (finished || isDestroyed || isFinishing || mode != NativeMissionMode.PRECISE_PLACE) return@runOnUiThread
+                refreshChrome()
+                if (consecutiveMatches >= REQUIRED_MATCHES) completeMission()
+            }
         } catch (error: Throwable) {
             Log.w(TAG, "Validation interrompue", error)
         } finally {
@@ -831,6 +830,7 @@ class MissionActivity : ComponentActivity(), SensorEventListener {
         val task = labeler.process(InputImage.fromBitmap(bitmap, 0))
         task
             .addOnSuccessListener { labels ->
+                if (finished || isDestroyed || isFinishing || mode != NativeMissionMode.SKY_FALLBACK) return@addOnSuccessListener
                 val sky = labels.any { it.text.equals("Sky", ignoreCase = true) }
                 if (skyFrames.size == SKY_WINDOW) skyFrames.removeFirst()
                 skyFrames.addLast(sky)
@@ -851,7 +851,7 @@ class MissionActivity : ComponentActivity(), SensorEventListener {
     }
 
     private fun captureEnrollment() {
-        if (enrollmentCount >= MIN_ENROLLMENT_CAPTURES) {
+        if (enrollmentCount >= MAX_ENROLLMENT_CAPTURES) {
             finish()
             return
         }
@@ -886,11 +886,11 @@ class MissionActivity : ComponentActivity(), SensorEventListener {
         }
         detector.process(InputImage.fromBitmap(source, 0))
             .addOnSuccessListener { objects ->
-                runOnAnalyzer { storeEnrollment(source, objects.map { it.boundingBox }) }
+                runOnAnalyzer(source) { storeEnrollment(source, objects.map { it.boundingBox }) }
             }
             .addOnFailureListener { error ->
                 Log.w(TAG, "Localisation impossible : cadrage central", error)
-                runOnAnalyzer { storeEnrollment(source, emptyList()) }
+                runOnAnalyzer(source) { storeEnrollment(source, emptyList()) }
             }
     }
 
@@ -929,37 +929,35 @@ class MissionActivity : ComponentActivity(), SensorEventListener {
                 crop.compress(Bitmap.CompressFormat.JPEG, 68, stream)
                 stream.toByteArray()
             }
-            crop.recycle()
+            if (crop !== source) crop.recycle()
             if (embedding == null) return
-            referenceStore.appendEmbedding(MissionReferenceStore.DRAFT_ID, embedding, thumbnail)
+            val vectors = mutableListOf(embedding)
             // Les recadrages suivants enrichissent la référence sans changer la vignette.
             for (extra in regions.drop(1)) {
                 val extraCrop = runCatching {
                     Bitmap.createBitmap(source, extra.left, extra.top, extra.width, extra.height)
                 }.getOrNull() ?: continue
                 val extraEmbedding = runCatching { embed(extraCrop) }.getOrNull()
-                extraCrop.recycle()
-                if (extraEmbedding != null) {
-                    referenceStore.appendEmbedding(
-                        MissionReferenceStore.DRAFT_ID,
-                        extraEmbedding,
-                        null,
-                    )
-                }
+                if (extraCrop !== source) extraCrop.recycle()
+                if (extraEmbedding != null) vectors.add(extraEmbedding)
             }
-            enrollmentCount = referenceStore.count(MissionReferenceStore.DRAFT_ID)
-            rotationAccumulatorRad = 0f
-            rerollChallenge()
-            runOnUiThread { refreshChrome() }
+            if (isFinishing || isDestroyed) return
+            val count = referenceStore.appendCapture(MissionReferenceStore.DRAFT_ID, vectors, thumbnail)
+            runOnUiThread {
+                enrollmentCount = count
+                rotationAccumulatorRad = 0f
+                rerollChallenge()
+                if (count >= MIN_ENROLLMENT_CAPTURES) finish()
+            }
         } catch (error: Throwable) {
             Log.w(TAG, "Capture impossible", error)
         } finally {
             source.recycle()
-            capturingEnrollment = false
             runOnUiThread {
+                capturingEnrollment = false
+                if (isFinishing || isDestroyed) return@runOnUiThread
                 captureButton.isEnabled = !finished
                 refreshChrome()
-                if (enrollmentCount >= MAX_ENROLLMENT_CAPTURES) finish()
             }
         }
     }
@@ -969,7 +967,15 @@ class MissionActivity : ComponentActivity(), SensorEventListener {
         rotationAccumulatorRad >= MIN_CAPTURE_ROTATION_RAD
 
     private fun completeMission() {
-        if (finished) return
+        if (finished || isFinishing || isDestroyed) return
+        if (isPreview) {
+            finished = true
+            handler.removeCallbacks(ticker)
+            android.widget.Toast.makeText(this, "Repère reconnu", android.widget.Toast.LENGTH_SHORT).show()
+            finish()
+            return
+        }
+        if (isDraft || AlarmSession.alarmId != alarmId) return
         finished = true
         handler.removeCallbacks(ticker)
 
@@ -1208,15 +1214,21 @@ class MissionActivity : ComponentActivity(), SensorEventListener {
     override fun onDestroy() {
         handler.removeCallbacksAndMessages(null)
         if (::sensorManager.isInitialized) sensorManager.unregisterListener(this)
-        if (::cameraExecutor.isInitialized) cameraExecutor.shutdownNow()
-        imageEmbedder?.close()
-        imageEmbedder = null
+        finished = true
+        // Attendre les inférences déjà lancées avant de fermer le modèle natif.
+        if (::cameraExecutor.isInitialized) {
+            cameraExecutor.execute {
+                imageEmbedder?.close()
+                latestBitmap?.recycle()
+            }
+            cameraExecutor.shutdown()
+        } else {
+            imageEmbedder?.close()
+        }
         imageLabeler?.close()
         imageLabeler = null
         objectDetector?.close()
         objectDetector = null
-        latestBitmap?.takeIf { !it.isRecycled }?.recycle()
-        latestBitmap = null
         super.onDestroy()
     }
 
@@ -1232,7 +1244,6 @@ class MissionActivity : ComponentActivity(), SensorEventListener {
          */
         fun alarmIntent(context: Context, alarmId: String): Intent =
             Intent(context, MissionActivity::class.java).apply {
-                addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP)
                 if (context !is android.app.Activity) addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
                 putExtra(AlarmScheduler.EXTRA_ALARM_ID, alarmId)
                 putExtra(EXTRA_MODE, NativeMissionMode.PRECISE_PLACE.raw)
@@ -1278,7 +1289,7 @@ class MissionActivity : ComponentActivity(), SensorEventListener {
         private const val SKY_REQUIRED = 3
         private const val AUTO_CLOSE_MS = 120_000L
         private const val MIN_ENROLLMENT_CAPTURES = 3
-        private const val MAX_ENROLLMENT_CAPTURES = 5
+        private const val MAX_ENROLLMENT_CAPTURES = MissionReferenceStore.MAX_CAPTURES
 
         /** Consignes tirées au sort : une capture statique ne peut pas les satisfaire. */
         private val MOTION_CHALLENGES = listOf(

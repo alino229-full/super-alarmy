@@ -28,12 +28,12 @@ class AlarmReceiver : BroadcastReceiver() {
         // Réarme uniquement les réveils récurrents ; le réveil ponctuel garde son enregistrement
         // jusqu'à l'arrêt de la sonnerie, sans quoi la mission et le secours ciel perdent leur
         // contexte.
-        AlarmScheduler(context).scheduleNextAfterFire(record)
+        // Un report ne doit jamais décaler l'occurrence déjà reprogrammée.
+        if (intent.hasExtra(AlarmService.EXTRA_SCHEDULED_AT)) return
 
         // Sans cette annonce, la base locale gardait l'heure déjà passée et l'accueil affichait
         // un réveil récurrent au mauvais horaire jusqu'à sa prochaine modification.
-        AlarmStore(context).get(id)
-            ?.takeIf { it.triggerAtEpochMs > record.triggerAtEpochMs }
+        AlarmScheduler(context).scheduleNextAfterFire(record)
             ?.let { updated ->
                 AlarmEventBridge.send(
                     NativeAlarmEvent(

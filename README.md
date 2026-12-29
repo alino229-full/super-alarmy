@@ -158,17 +158,23 @@ cd android
 Ces trois commandes sont celles exécutées par l’intégration continue
 (`.github/workflows/ci.yml`) à chaque poussée.
 
-## Avant une diffusion
+## Compilation Android
 
-- [ ] **Clé de signature de diffusion.** La variante `release` est signée avec la clé de débogage
-      (`android/app/build.gradle.kts`). Elle convient au partage direct d’un APK, pas à une
-      publication. Le changement de clé impose une désinstallation : il doit intervenir **avant**
-      que la protection contre la désinstallation ne soit activée chez qui que ce soit.
-- [ ] **Numéro de build.** `pubspec.yaml` porte le `versionCode` Android et ne peut jamais
-      reculer ; un appareil refuse un paquet plus ancien que celui déjà installé.
-- [ ] **Empreintes des modèles** vérifiées (voir plus bas).
-- [ ] **Piste de tests internes Play**, pour obtenir le rapport pré-lancement sur un parc
-      d’appareils réels — la seule mesure sérieuse de la compatibilité constructeur.
+La signature de diffusion utilise les propriétés `storeFile`, `storePassword`,
+`keyAlias` et `keyPassword` du fichier local `android/key.properties`, exclu de Git.
+Le chemin du certificat est absolu ou relatif au dossier `android`.
+
+```powershell
+flutter build apk --release --split-per-abi
+```
+
+Pour un essai interne avec la clé de débogage dans PowerShell uniquement
+
+```powershell
+$env:SUPER_ALARMY_INTERNAL_BUILD = 'true'
+try { flutter build apk --release --split-per-abi }
+finally { Remove-Item Env:SUPER_ALARMY_INTERNAL_BUILD }
+```
 
 ## Modèles embarqués
 

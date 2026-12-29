@@ -229,7 +229,7 @@ class _AlarmWizardPageState extends ConsumerState<AlarmWizardPage>
     );
   }
 
-  Future<void> _capture() async {
+  Future<void> _capture({bool preview = false}) async {
     final String label = _labelController.text.trim();
     if (label.length < 2) {
       setState(() => _error = 'Nommez votre repère avant d’ouvrir la caméra.');
@@ -239,14 +239,24 @@ class _AlarmWizardPageState extends ConsumerState<AlarmWizardPage>
     try {
       await ref
           .read(nativeAlarmRepositoryProvider)
-          .startMission(_enrollmentAlarmId, NativeMissionMode.enrollment);
+          .startMission(
+            _enrollmentAlarmId,
+            preview
+                ? NativeMissionMode.precisePlace
+                : NativeMissionMode.enrollment,
+          );
       if (mounted) setState(() => _error = null);
     } on PlatformException catch (exception) {
+      if (!mounted) return;
       setState(
         () => _error = exception.message ?? 'La caméra n’a pas pu démarrer.',
       );
     } catch (exception) {
-      setState(() => _error = 'La caméra n’a pas pu démarrer : $exception');
+      if (mounted) {
+        setState(
+          () => _error = 'Vérifiez l’accès à la caméra, puis réessayez.',
+        );
+      }
     }
   }
 
@@ -371,6 +381,7 @@ class _AlarmWizardPageState extends ConsumerState<AlarmWizardPage>
                     draft: draft,
                     labelController: _labelController,
                     onCapture: _capture,
+                    onPreview: () => _capture(preview: true),
                     onReset: _resetCaptures,
                   ),
                   AlarmSoundStep(plan: draft.sound),
@@ -809,12 +820,14 @@ class _MissionSequenceStep extends ConsumerWidget {
     required this.draft,
     required this.labelController,
     required this.onCapture,
+    required this.onPreview,
     required this.onReset,
   });
 
   final AlarmDraft draft;
   final TextEditingController labelController;
   final VoidCallback onCapture;
+  final VoidCallback onPreview;
   final VoidCallback onReset;
 
   Future<void> _addMission(BuildContext context, WidgetRef ref) async {
@@ -1114,6 +1127,7 @@ class _MissionSequenceStep extends ConsumerWidget {
             labelController: labelController,
             captureCount: draft.captureCount,
             onCapture: onCapture,
+            onPreview: onPreview,
             onReset: onReset,
           ),
         ],
@@ -1282,12 +1296,14 @@ class _PhotoReferencePanel extends ConsumerWidget {
     required this.labelController,
     required this.captureCount,
     required this.onCapture,
+    required this.onPreview,
     required this.onReset,
   });
 
   final TextEditingController labelController;
   final int captureCount;
   final VoidCallback onCapture;
+  final VoidCallback onPreview;
   final VoidCallback onReset;
 
   @override
@@ -1363,6 +1379,12 @@ class _PhotoReferencePanel extends ConsumerWidget {
             captureCount == 0 ? 'Prendre la première vue' : 'Ajouter une vue',
           ),
         ),
+        if (captureCount >= AlarmDraft.requiredCaptures)
+          OutlinedButton.icon(
+            onPressed: onPreview,
+            icon: const Icon(Icons.center_focus_strong_outlined),
+            label: const Text('Tester le repère'),
+          ),
         if (captureCount > 0)
           TextButton.icon(
             onPressed: onReset,
